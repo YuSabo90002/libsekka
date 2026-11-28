@@ -23,6 +23,7 @@ use crate::context::{ConversionState, RegistrationCursorMove, SekkaContext};
 use crate::dictionary::immutable_dict::ImmutableFileDict;
 use crate::dictionary::user_dict::UserDict;
 use crate::dictionary::{DictError, Dictionary};
+use crate::key_options::{KeyState, PressAction, ReleaseAction};
 
 /// Helper that recognizes a Ctrl + letter key
 ///
@@ -713,6 +714,8 @@ pub struct SekkaContextFfi {
     /// application (D-03). Taking it with `sekka_context_take_forward_key` resets
     /// it to false.
     forward_key: bool,
+    /// SandS and sticky shift (M010), applied before the existing key handling
+    keys: KeyState,
 }
 
 /// Dictionary handle for the FFI (an opaque pointer)
@@ -744,6 +747,7 @@ pub extern "C" fn sekka_context_new() -> *mut SekkaContextFfi {
         let ffi = Box::new(SekkaContextFfi {
             ctx: SekkaContext::new(),
             forward_key: false,
+            keys: KeyState::new(),
         });
         Box::into_raw(ffi)
     })
@@ -770,8 +774,9 @@ pub unsafe extern "C" fn sekka_context_free(ctx: *mut SekkaContextFfi) {
 
 /// Resets the state of an input context
 ///
-/// Clears the preedit, the output queue and the romaji buffer. The dictionary list
-/// is not reset.
+/// Clears the preedit, the output queue and the romaji buffer, and drops a held
+/// SandS Space and a pending sticky shift key (M010). The dictionary list and the
+/// key options are not reset.
 /// Passing a NULL pointer does nothing.
 ///
 /// # Safety
@@ -783,8 +788,55 @@ pub unsafe extern "C" fn sekka_context_reset(ctx: *mut SekkaContextFfi) {
     }
     let _ = catch_unwind(std::panic::AssertUnwindSafe(|| {
         let ctx = unsafe { &mut *ctx };
+        ctx.keys.clear();
         ctx.ctx.reset();
     }));
+}
+
+/// Sets the SandS and sticky shift options (M010)
+///
+/// # Arguments
+/// * `ctx` - pointer to the input context
+/// * `sands_enabled` - non-zero enables SandS (a held unmodified Space shifts the
+///   letters `a`-`z`; a Space pressed and released alone is a Space)
+/// * `sticky_keysym` - 0 disables sticky shift; otherwise the keysym of the
+///   sticky shift key, which must be printable ASCII from 0x21 to 0x7E other
+///   than a digit or a letter
+/// * `space_is_trigger` - non-zero when an unmodified Space is one of the
+///   conversion trigger keys, so a Space pressed and released alone converts
+///
+/// Every call drops a held Space and a pending sticky key. A new context starts
+/// as if called with (0, 0, 0).
+///
+/// # Returns
+/// 1 when all three values were applied. 0 for a NULL pointer or on panic. 0 also
+/// when `sticky_keysym` is not accepted: sticky shift is then disabled and the
+/// other two values are still applied.
+///
+/// # Safety
+/// `ctx` must be NULL or an unfreed pointer returned by `sekka_context_new`.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_context_set_key_options(
+    ctx: *mut SekkaContextFfi,
+    sands_enabled: c_int,
+    sticky_keysym: u32,
+    space_is_trigger: c_int,
+) -> c_int {
+    if ctx.is_null() {
+        return 0;
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = unsafe { &mut *ctx };
+        if ctx
+            .keys
+            .set_options(sands_enabled != 0, sticky_keysym, space_is_trigger != 0)
+        {
+            1
+        } else {
+            0
+        }
+    }))
+    .unwrap_or(0)
 }
 
 /// Frees a string allocated for the C side
@@ -826,8 +878,21 @@ pub extern "C" fn sekka_get_version() -> *const c_char {
 ///   passes the unnormalized keysym (`KeyEvent::rawKey()`), so `Alt+d` arrives as `d`
 ///   and `Alt+Shift+d` as `D` (D-185/D-186). Every other key is normalized, and a
 ///   letter held with Ctrl arrives uppercase (`ctrl_letter`).
-/// * `modifiers` - the modifier key bitmask
-/// * `is_release` - non-zero for a key release
+/// * `modifiers` - the modifier key bitmask: Shift `0x1`, Ctrl `0x4`, Alt `0x8`,
+///   Super `0x40`. Shift is read only to keep a Shift+Space out of SandS (M010).
+/// * `is_release` - non-zero for a key release. The frontend passes every press
+///   and release except lone modifier keys (M010).
+///
+/// M010: SandS and sticky shift (`sekka_context_set_key_options`) rewrite the key
+/// before the handling below. An unmodified Space press is held under SandS and
+/// its auto-repeat is swallowed; a letter `a`-`z` pressed while it is held is
+/// handled as uppercase. Released without another key in between, the Space acts
+/// as the trigger (`sekka_context_trigger`) when it is a trigger key and as an
+/// unmodified Space press otherwise; when that is not consumed the forward flag is
+/// set so the frontend forwards a Space press. The sticky shift key is held until
+/// the next press: a letter is handled as uppercase, the sticky key again types it
+/// once, BackSpace cancels it, and any other key types it before that key. With
+/// both features disabled every release returns 0 and changes nothing.
 ///
 /// # Returns
 /// Returns 1 when the event was consumed and 0 when it was ignored.
@@ -847,10 +912,8 @@ pub unsafe extern "C" fn sekka_context_process_key_event(
     }
     catch_unwind(std::panic::AssertUnwindSafe(|| {
         let ctx = unsafe { &mut *ctx };
-        let release = is_release != 0;
-        // Ignore key releases.
-        if release {
-            return 0;
+        if is_release != 0 {
+            return process_release(ctx, keysym);
         }
 
         // Initialize the forward flag for this event (never carry over the previous one).
@@ -862,33 +925,135 @@ pub unsafe extern "C" fn sekka_context_process_key_event(
             return 0;
         }
 
-        // D-231 (Phase 16): Ctrl-G closes the real-time guide window in every state -
-        // with romaji (committed and forwarded, D-03), while reselecting (cancel,
-        // D-09), while registering (cancel the step, D-174) and with nothing at all
-        // (passed through). Only the guide is touched here; what the key itself does
-        // below is unchanged. Same modifier rule as the existing cancel: Ctrl without
-        // Alt or Super.
-        if (modifiers & MOD_CTRL) != 0
-            && (modifiers & (MOD_ALT | MOD_SUPER)) == 0
-            && ctrl_letter(keysym, b'g')
-        {
-            ctx.ctx.stop_guide();
+        // M010: SandS and sticky shift rewrite the press first. With both
+        // disabled this is always `Process` with the same keysym and no sticky
+        // key; only the Shift bit is removed, which nothing below reads.
+        match ctx.keys.press(keysym, modifiers) {
+            PressAction::Consume => 1,
+            PressAction::Process {
+                sticky,
+                keysym,
+                modifiers,
+            } => {
+                let typed = match sticky {
+                    Some(sticky) => type_sticky_key(ctx, sticky),
+                    None => false,
+                };
+                let consumed = process_press(ctx, keysym, modifiers);
+                if typed && consumed == 0 {
+                    ctx.forward_key = true;
+                    1
+                } else {
+                    consumed
+                }
+            }
         }
-
-        // Phase 10: while registering, every key is consumed by the
-        // registration mode itself (REG-02 - nothing is ever forwarded to the
-        // application from here). `handle_registration_key` routes to the
-        // innermost step's context and calls `absorb_registration_output`
-        // itself before returning (D-178), pulling whatever that step just
-        // committed up into its parent's draft.
-        if ctx.ctx.is_registering() {
-            handle_registration_key(&mut ctx.ctx, keysym, modifiers);
-            return 1;
-        }
-
-        route_key(&mut ctx.ctx, &mut ctx.forward_key, keysym, modifiers, true)
     }))
     .unwrap_or(0)
+}
+
+/// The existing handling of one key press, after SandS and sticky shift
+///
+/// `modifiers` carries no Shift bit.
+fn process_press(ctx: &mut SekkaContextFfi, keysym: u32, modifiers: u32) -> c_int {
+    // D-231 (Phase 16): Ctrl-G closes the real-time guide window in every state -
+    // with romaji (committed and forwarded, D-03), while reselecting (cancel,
+    // D-09), while registering (cancel the step, D-174) and with nothing at all
+    // (passed through). Only the guide is touched here; what the key itself does
+    // below is unchanged. Same modifier rule as the existing cancel: Ctrl without
+    // Alt or Super.
+    if (modifiers & MOD_CTRL) != 0
+        && (modifiers & (MOD_ALT | MOD_SUPER)) == 0
+        && ctrl_letter(keysym, b'g')
+    {
+        ctx.ctx.stop_guide();
+    }
+
+    // Phase 10: while registering, every key is consumed by the
+    // registration mode itself (REG-02 - nothing is ever forwarded to the
+    // application from here). `handle_registration_key` routes to the
+    // innermost step's context and calls `absorb_registration_output`
+    // itself before returning (D-178), pulling whatever that step just
+    // committed up into its parent's draft.
+    if ctx.ctx.is_registering() {
+        handle_registration_key(&mut ctx.ctx, keysym, modifiers);
+        return 1;
+    }
+
+    route_key(&mut ctx.ctx, &mut ctx.forward_key, keysym, modifiers, true)
+}
+
+/// Types a sticky shift key as itself, before the key that resolved it (M010)
+///
+/// The key goes through the ordinary press handling. When that would leave it
+/// unconsumed or ask for it to be forwarded, the character is committed as text
+/// instead, since the application never sees this key event. Returns true (the
+/// key event is consumed).
+fn type_sticky_key(ctx: &mut SekkaContextFfi, sticky: u32) -> bool {
+    let consumed = process_press(ctx, sticky, 0);
+    if consumed == 0 || ctx.forward_key {
+        ctx.forward_key = false;
+        ctx.ctx.commit_alt_passthrough_char(sticky as u8 as char);
+    }
+    true
+}
+
+/// The handling of one conversion trigger (the body of `sekka_context_trigger`)
+fn process_trigger(ctx: &mut SekkaContextFfi) -> c_int {
+    // D-230 (Phase 16): every trigger key restarts the 30-second real-time guide
+    // window, whether or not it is consumed - including a pass-through with an
+    // empty buffer, a lone held `/`, reselection and conversion inside word
+    // registration.
+    ctx.ctx.extend_guide();
+
+    // Phase 10: while registering, the trigger is just an ordinary key
+    // routed to the innermost step (Ctrl-J conversion inside the word
+    // being assembled, REG-02) and always consumed - never forwarded.
+    if ctx.ctx.is_registering() {
+        ctx.ctx.active_mut().process_key('\0', true);
+        ctx.ctx.absorb_registration_output();
+        return 1;
+    }
+
+    if ctx.ctx.process_key('\0', true) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Handles a key release (M010)
+///
+/// Only the release of a Space held for SandS does anything. With SandS and
+/// sticky shift both disabled every release returns 0 and changes nothing.
+fn process_release(ctx: &mut SekkaContextFfi, keysym: u32) -> c_int {
+    if ctx.keys.is_inactive() {
+        return 0;
+    }
+    match ctx.keys.release(keysym) {
+        ReleaseAction::Ignore => 0,
+        ReleaseAction::Consume => {
+            ctx.forward_key = false;
+            1
+        }
+        ReleaseAction::SpaceTap { sticky, trigger } => {
+            ctx.forward_key = false;
+            if let Some(sticky) = sticky {
+                type_sticky_key(ctx, sticky);
+            }
+            let consumed = if trigger {
+                process_trigger(ctx)
+            } else {
+                process_press(ctx, 0x20, 0)
+            };
+            // The Space press itself was consumed when it arrived; when what it
+            // stands for is not consumed, ask the frontend to forward it.
+            if consumed == 0 {
+                ctx.forward_key = true;
+            }
+            1
+        }
+    }
 }
 
 /// Takes whether the raw key of the previous key event should be forwarded to the
@@ -923,6 +1088,9 @@ pub unsafe extern "C" fn sekka_context_take_forward_key(ctx: *mut SekkaContextFf
 /// word being assembled in the popup (D-170). The application's own preedit
 /// during registration is `sekka_context_get_registration_reading` instead.
 ///
+/// While a sticky shift key is pending (M010), its character is inserted at the
+/// cursor (`sekka_context_get_preedit_cursor_pos`).
+///
 /// The caller is responsible for freeing the returned pointer with `sekka_free_string`.
 /// Returns NULL for a NULL pointer or on panic.
 ///
@@ -935,10 +1103,19 @@ pub unsafe extern "C" fn sekka_context_get_preedit(ctx: *mut SekkaContextFfi) ->
     }
     catch_unwind(std::panic::AssertUnwindSafe(|| {
         let ctx = unsafe { &mut *ctx };
-        let preedit = ctx
+        let mut preedit = ctx
             .ctx
             .registration_word()
             .unwrap_or_else(|| ctx.ctx.get_preedit().to_string());
+        // M010: a pending sticky shift key is shown at the cursor.
+        if let Some(sticky) = ctx.keys.pending_sticky_char() {
+            let pos = preedit_cursor_byte_pos(&ctx.ctx).min(preedit.len());
+            if preedit.is_char_boundary(pos) {
+                preedit.insert(pos, sticky);
+            } else {
+                preedit.push(sticky);
+            }
+        }
         match CString::new(preedit) {
             Ok(cstr) => cstr.into_raw(),
             Err(_) => ptr::null_mut(),
@@ -950,7 +1127,8 @@ pub unsafe extern "C" fn sekka_context_get_preedit(ctx: *mut SekkaContextFfi) ->
 /// Gets the cursor position within the preedit
 ///
 /// Returns the cursor position in bytes within the string
-/// `sekka_context_get_preedit` returns. While registering, this is the
+/// `sekka_context_get_preedit` returns. While a sticky shift key is pending
+/// (M010), the position is right after that key. While registering, this is the
 /// display cursor inside `registration_word()`: the UTF-8 byte offset right
 /// after the part of the word before the cursor and the inner step's own
 /// preedit (`SekkaContext::registration_cursor_byte_pos`).
@@ -965,12 +1143,21 @@ pub unsafe extern "C" fn sekka_context_get_preedit_cursor_pos(ctx: *mut SekkaCon
     }
     catch_unwind(std::panic::AssertUnwindSafe(|| {
         let ctx = unsafe { &mut *ctx };
-        match ctx.ctx.registration_cursor_byte_pos() {
-            Some(pos) => pos as c_int,
-            None => ctx.ctx.get_preedit().len() as c_int,
-        }
+        let pos = preedit_cursor_byte_pos(&ctx.ctx);
+        // M010: the cursor sits after a pending sticky shift key.
+        let sticky_len = ctx.keys.pending_sticky_char().map_or(0, char::len_utf8);
+        (pos + sticky_len) as c_int
     }))
     .unwrap_or(0)
+}
+
+/// The cursor's byte offset in the preedit, before a pending sticky shift key is
+/// added (`registration_cursor_byte_pos` while registering, else the end)
+fn preedit_cursor_byte_pos(ctx: &SekkaContext) -> usize {
+    match ctx.registration_cursor_byte_pos() {
+        Some(pos) => pos,
+        None => ctx.get_preedit().len(),
+    }
 }
 
 /// Polls for a committed output string
@@ -1689,6 +1876,9 @@ pub unsafe extern "C" fn sekka_context_save_dictionaries(ctx: *mut SekkaContextF
 /// trigger was pressed" (the signature of `sekka_context_process_key_event` does
 /// not change, D-110).
 ///
+/// M010: a Space held for SandS counts as used (its release types nothing), and
+/// a pending sticky shift key is typed as itself before converting.
+///
 /// # Returns
 /// Returns 1 when the event was consumed and 0 when it was ignored. Returns 0 for a
 /// NULL pointer or on panic.
@@ -1708,25 +1898,18 @@ pub unsafe extern "C" fn sekka_context_trigger(ctx: *mut SekkaContextFfi) -> c_i
         // trigger press would deliver the raw key to the application twice.
         ctx.forward_key = false;
 
-        // D-230 (Phase 16): every trigger key restarts the 30-second real-time guide
-        // window, whether or not it is consumed - including a pass-through with an
-        // empty buffer, a lone held `/`, reselection and conversion inside word
-        // registration.
-        ctx.ctx.extend_guide();
-
-        // Phase 10: while registering, the trigger is just an ordinary key
-        // routed to the innermost step (Ctrl-J conversion inside the word
-        // being assembled, REG-02) and always consumed - never forwarded.
-        if ctx.ctx.is_registering() {
-            ctx.ctx.active_mut().process_key('\0', true);
-            ctx.ctx.absorb_registration_output();
-            return 1;
-        }
-
-        if ctx.ctx.process_key('\0', true) {
+        // M010: a held SandS Space counts as used, and a pending sticky shift
+        // key is typed as itself before converting.
+        let typed = match ctx.keys.trigger() {
+            Some(sticky) => type_sticky_key(ctx, sticky),
+            None => false,
+        };
+        let consumed = process_trigger(ctx);
+        if typed && consumed == 0 {
+            ctx.forward_key = true;
             1
         } else {
-            0
+            consumed
         }
     }))
     .unwrap_or(0)
@@ -6657,6 +6840,566 @@ mod tests {
             assert_eq!(reg_reading_string(ctx), "か");
             assert_eq!(sekka_context_is_registering(ctx), 1);
 
+            sekka_context_free(ctx);
+        }
+    }
+
+    // === M010: SandS and sticky shift through the C ABI ===
+
+    const SPACE: u32 = 0x20;
+    const SEMI: u32 = b';' as u32;
+    const BACKSPACE: u32 = 0xFF08;
+    const RETURN: u32 = 0xFF0D;
+    const SHIFT: u32 = 0x1;
+
+    /// One key event for `run_events`
+    #[derive(Clone, Copy)]
+    enum Ev {
+        /// A key press (keysym, modifiers)
+        P(u32, u32),
+        /// A key release
+        R(u32),
+        /// The conversion trigger (`sekka_context_trigger`)
+        T,
+        /// `sekka_context_reset`
+        Reset,
+    }
+
+    /// What a sequence of events produced: every return value, every
+    /// forward flag, all committed output and the final preedit
+    #[derive(Debug, PartialEq)]
+    struct Outcome {
+        consumed: Vec<c_int>,
+        forwarded: Vec<c_int>,
+        output: String,
+        preedit: String,
+        cursor: c_int,
+    }
+
+    /// Presses each character of `word` in turn
+    fn word_events(word: &str) -> Vec<Ev> {
+        word.chars().map(|c| Ev::P(c as u32, 0)).collect()
+    }
+
+    unsafe fn run_events(ctx: *mut SekkaContextFfi, events: &[Ev]) -> Outcome {
+        unsafe {
+            let mut consumed = Vec::new();
+            let mut forwarded = Vec::new();
+            let mut output = String::new();
+            for ev in events {
+                let r = match *ev {
+                    Ev::P(k, m) => sekka_context_process_key_event(ctx, k, m, 0),
+                    Ev::R(k) => sekka_context_process_key_event(ctx, k, 0, 1),
+                    Ev::T => sekka_context_trigger(ctx),
+                    Ev::Reset => {
+                        sekka_context_reset(ctx);
+                        -1
+                    }
+                };
+                consumed.push(r);
+                forwarded.push(sekka_context_take_forward_key(ctx));
+                while let Some(out) = take_output(ctx) {
+                    output.push_str(&out);
+                }
+            }
+            Outcome {
+                consumed,
+                forwarded,
+                output,
+                preedit: preedit_string(ctx),
+                cursor: sekka_context_get_preedit_cursor_pos(ctx),
+            }
+        }
+    }
+
+    /// Runs `events` on a fresh context (no dictionary) with the given options
+    unsafe fn run_with(options: (c_int, u32, c_int), events: &[Ev]) -> Outcome {
+        unsafe {
+            let ctx = sekka_context_new();
+            assert_eq!(
+                sekka_context_set_key_options(ctx, options.0, options.1, options.2),
+                1
+            );
+            let outcome = run_events(ctx, events);
+            sekka_context_free(ctx);
+            outcome
+        }
+    }
+
+    /// Runs `events` on a fresh context with a dictionary holding かんじ -> 漢字
+    unsafe fn run_with_kanji_dict(options: (c_int, u32, c_int), events: &[Ev]) -> Outcome {
+        unsafe {
+            let handles = context_with_real_dicts(&[(
+                "かんじ",
+                vec![DictEntry::new("漢字"), DictEntry::new("幹事")],
+            )]);
+            let ctx = handles.ctx;
+            assert_eq!(
+                sekka_context_set_key_options(ctx, options.0, options.1, options.2),
+                1
+            );
+            let outcome = run_events(ctx, events);
+            sekka_free_dictionary(handles.master_dict);
+            sekka_free_dictionary(handles.user_dict);
+            sekka_context_free(ctx);
+            outcome
+        }
+    }
+
+    const OFF: (c_int, u32, c_int) = (0, 0, 0);
+    const SANDS: (c_int, u32, c_int) = (1, 0, 0);
+    const SANDS_TRIGGER: (c_int, u32, c_int) = (1, 0, 1);
+    const STICKY: (c_int, u32, c_int) = (0, SEMI, 0);
+    const BOTH: (c_int, u32, c_int) = (1, SEMI, 0);
+
+    #[test]
+    fn set_key_options_accepts_and_rejects_values() {
+        unsafe {
+            assert_eq!(
+                sekka_context_set_key_options(ptr::null_mut(), 1, SEMI, 1),
+                0
+            );
+            let ctx = sekka_context_new();
+            assert_eq!(sekka_context_set_key_options(ctx, 1, SEMI, 1), 1);
+            assert_eq!(sekka_context_set_key_options(ctx, 0, 0, 0), 1);
+            assert_eq!(sekka_context_set_key_options(ctx, 0, b'/' as u32, 0), 1);
+            sekka_context_free(ctx);
+        }
+    }
+
+    #[test]
+    fn rejected_sticky_keys_disable_sticky_shift_but_keep_sands() {
+        // E13
+        unsafe {
+            for bad in [b'a' as u32, b'1' as u32, SPACE] {
+                let ctx = sekka_context_new();
+                assert_eq!(sekka_context_set_key_options(ctx, 1, bad, 0), 0);
+                // Sticky shift is off: the rejected key is typed as usual.
+                let plain = run_events(ctx, &[Ev::P(b';' as u32, 0), Ev::P(b'k' as u32, 0)]);
+                assert_eq!(plain.preedit, ";k");
+                // SandS still applies.
+                let shifted =
+                    run_events(ctx, &[Ev::P(SPACE, 0), Ev::P(b'a' as u32, 0), Ev::R(SPACE)]);
+                assert_eq!(shifted.preedit, ";kA");
+                sekka_context_free(ctx);
+            }
+        }
+    }
+
+    #[test]
+    fn with_both_disabled_releases_return_zero_and_change_nothing() {
+        // SC4
+        unsafe {
+            let base = word_events("ka");
+            let mut with_releases = Vec::new();
+            for ev in &base {
+                with_releases.push(*ev);
+                if let Ev::P(k, _) = ev {
+                    with_releases.push(Ev::R(*k));
+                }
+            }
+            with_releases.push(Ev::R(SPACE));
+            with_releases.push(Ev::R(SEMI));
+            let a = run_with(OFF, &base);
+            let b = run_with(OFF, &with_releases);
+            assert_eq!(a.preedit, b.preedit);
+            assert_eq!(a.output, b.output);
+            for (i, ev) in with_releases.iter().enumerate() {
+                if let Ev::R(_) = ev {
+                    assert_eq!(b.consumed[i], 0);
+                    assert_eq!(b.forwarded[i], 0);
+                }
+            }
+            // A held Space repeats as before and `;` is an ordinary romaji character.
+            let held = [
+                Ev::P(b'k' as u32, 0),
+                Ev::P(SPACE, 0),
+                Ev::P(SPACE, 0),
+                Ev::P(SEMI, 0),
+            ];
+            let held_out = run_with(OFF, &held);
+            assert_eq!(held_out.output, "k ");
+            assert_eq!(held_out.consumed, vec![1, 1, 0, 1]);
+            assert_eq!(held_out.preedit, ";");
+        }
+    }
+
+    #[test]
+    fn sands_space_held_over_k_gives_the_same_conversion_as_kanji() {
+        // SC1
+        unsafe {
+            let mut events = vec![Ev::P(SPACE, 0), Ev::P(b'k' as u32, 0), Ev::R(SPACE)];
+            events.extend(word_events("anji"));
+            events.push(Ev::T);
+            let sands = run_with_kanji_dict(SANDS, &events);
+
+            let mut reference = word_events("Kanji");
+            reference.push(Ev::T);
+            let plain = run_with_kanji_dict(OFF, &reference);
+
+            assert_eq!(sands.preedit, plain.preedit);
+            assert_eq!(sands.preedit, "漢字");
+            assert_eq!(sands.output, plain.output);
+        }
+    }
+
+    #[test]
+    fn sands_space_tap_gives_one_space_even_with_auto_repeat() {
+        // SC2
+        unsafe {
+            let plain = run_with(OFF, &[Ev::P(b'k' as u32, 0), Ev::P(SPACE, 0)]);
+            for repeats in [0, 1, 5] {
+                let mut events = vec![Ev::P(b'k' as u32, 0), Ev::P(SPACE, 0)];
+                for _ in 0..repeats {
+                    events.push(Ev::P(SPACE, 0));
+                }
+                events.push(Ev::R(SPACE));
+                let sands = run_with(SANDS, &events);
+                assert_eq!(sands.output, plain.output);
+                assert_eq!(sands.output, "k ");
+                assert_eq!(sands.preedit, plain.preedit);
+                assert_eq!(*sands.consumed.last().unwrap(), 1);
+                assert_eq!(*sands.forwarded.last().unwrap(), 0);
+            }
+            // With nothing to commit the Space is forwarded on release, as the plain
+            // Space would have reached the application.
+            let empty = run_with(SANDS, &[Ev::P(SPACE, 0), Ev::P(SPACE, 0), Ev::R(SPACE)]);
+            assert_eq!(empty.consumed, vec![1, 1, 1]);
+            assert_eq!(empty.forwarded, vec![0, 0, 1]);
+            assert_eq!(empty.output, "");
+        }
+    }
+
+    #[test]
+    fn sticky_semicolon_before_k_gives_the_same_conversion_as_kanji() {
+        // SC3
+        unsafe {
+            let mut events = vec![Ev::P(SEMI, 0)];
+            events.extend(word_events("kanji"));
+            events.push(Ev::T);
+            let sticky = run_with_kanji_dict(STICKY, &events);
+
+            let mut reference = word_events("Kanji");
+            reference.push(Ev::T);
+            let plain = run_with_kanji_dict(OFF, &reference);
+
+            assert_eq!(sticky.preedit, plain.preedit);
+            assert_eq!(sticky.preedit, "漢字");
+
+            let twice = run_with(STICKY, &[Ev::P(SEMI, 0), Ev::P(SEMI, 0)]);
+            let once = run_with(OFF, &[Ev::P(SEMI, 0)]);
+            assert_eq!(twice.preedit, once.preedit);
+            assert_eq!(twice.preedit, ";");
+            assert_eq!(twice.output, "");
+        }
+    }
+
+    #[test]
+    fn sands_non_letter_keys_are_unshifted_and_the_space_is_not_typed() {
+        // E1
+        unsafe {
+            let sands = run_with(
+                SANDS,
+                &[
+                    Ev::P(b'k' as u32, 0),
+                    Ev::P(SPACE, 0),
+                    Ev::P(b'1' as u32, 0),
+                    Ev::P(RETURN, 0),
+                    Ev::R(SPACE),
+                ],
+            );
+            let plain = run_with(
+                OFF,
+                &[
+                    Ev::P(b'k' as u32, 0),
+                    Ev::P(b'1' as u32, 0),
+                    Ev::P(RETURN, 0),
+                ],
+            );
+            assert_eq!(sands.output, plain.output);
+            assert_eq!(sands.output, "k1");
+            assert_eq!(sands.forwarded[3], 1);
+            assert_eq!(*sands.consumed.last().unwrap(), 1);
+            assert_eq!(*sands.forwarded.last().unwrap(), 0);
+
+            // The trigger also uses the held Space.
+            let trig = run_with(
+                SANDS,
+                &[Ev::P(b'k' as u32, 0), Ev::P(SPACE, 0), Ev::T, Ev::R(SPACE)],
+            );
+            let trig_plain = run_with(OFF, &[Ev::P(b'k' as u32, 0), Ev::T]);
+            assert_eq!(trig.preedit, trig_plain.preedit);
+            assert_eq!(trig.output, trig_plain.output);
+        }
+    }
+
+    #[test]
+    fn sands_overlapping_presses_give_a_then_uppercase_b() {
+        // E2
+        unsafe {
+            let out = run_with(
+                SANDS,
+                &[
+                    Ev::P(b'a' as u32, 0),
+                    Ev::R(b'a' as u32),
+                    Ev::P(SPACE, 0),
+                    Ev::P(b'b' as u32, 0),
+                    Ev::R(SPACE),
+                    Ev::R(b'b' as u32),
+                ],
+            );
+            assert_eq!(out.preedit, "aB");
+            assert_eq!(out.output, "");
+        }
+    }
+
+    #[test]
+    fn sands_in_the_candidate_window_acts_like_shift_letter_or_space() {
+        // E3
+        unsafe {
+            let mut open = word_events("Kanji");
+            open.push(Ev::T);
+            open.push(Ev::T);
+
+            let mut shifted = open.clone();
+            shifted.extend([Ev::P(SPACE, 0), Ev::P(b'k' as u32, 0), Ev::R(SPACE)]);
+            let mut shifted_ref = open.clone();
+            shifted_ref.push(Ev::P(b'K' as u32, 0));
+            let a = run_with_kanji_dict(SANDS, &shifted);
+            let b = run_with_kanji_dict(OFF, &shifted_ref);
+            assert_eq!(a.preedit, b.preedit);
+            assert_eq!(a.output, b.output);
+
+            let mut tapped = open.clone();
+            tapped.extend([Ev::P(SPACE, 0), Ev::R(SPACE)]);
+            let mut tapped_ref = open.clone();
+            tapped_ref.push(Ev::P(SPACE, 0));
+            let a = run_with_kanji_dict(SANDS, &tapped);
+            let b = run_with_kanji_dict(OFF, &tapped_ref);
+            assert_eq!(a.preedit, b.preedit);
+            assert_eq!(a.output, b.output);
+            assert!(a.output.ends_with(' '));
+        }
+    }
+
+    #[test]
+    fn sands_tap_is_the_trigger_when_space_is_a_trigger_key() {
+        // E4
+        unsafe {
+            let mut events = word_events("Kanji");
+            events.extend([Ev::P(SPACE, 0), Ev::R(SPACE)]);
+            let mut reference = word_events("Kanji");
+            reference.push(Ev::T);
+            let a = run_with_kanji_dict(SANDS_TRIGGER, &events);
+            let b = run_with_kanji_dict(OFF, &reference);
+            assert_eq!(a.preedit, "漢字");
+            assert_eq!(a.preedit, b.preedit);
+
+            // Letters typed while it is held are still shifted.
+            let held = run_with(
+                SANDS_TRIGGER,
+                &[Ev::P(SPACE, 0), Ev::P(b'k' as u32, 0), Ev::R(SPACE)],
+            );
+            assert_eq!(held.preedit, "K");
+
+            // A tap with nothing to convert forwards the Space press.
+            let empty = run_with(SANDS_TRIGGER, &[Ev::P(SPACE, 0), Ev::R(SPACE)]);
+            assert_eq!(empty.forwarded, vec![0, 1]);
+        }
+    }
+
+    #[test]
+    fn reset_drops_the_held_space() {
+        // E5
+        unsafe {
+            let out = run_with(
+                SANDS,
+                &[
+                    Ev::P(b'k' as u32, 0),
+                    Ev::P(SPACE, 0),
+                    Ev::Reset,
+                    Ev::R(SPACE),
+                ],
+            );
+            assert_eq!(*out.consumed.last().unwrap(), 0);
+            assert_eq!(*out.forwarded.last().unwrap(), 0);
+            assert_eq!(out.output, "");
+            assert_eq!(out.preedit, "");
+        }
+    }
+
+    #[test]
+    fn a_space_release_without_its_press_is_passed_through() {
+        // E6
+        unsafe {
+            let out = run_with(BOTH, &[Ev::R(SPACE), Ev::P(b'k' as u32, 0), Ev::R(SPACE)]);
+            assert_eq!(out.consumed, vec![0, 1, 0]);
+            assert_eq!(out.preedit, "k");
+        }
+    }
+
+    #[test]
+    fn a_space_with_a_real_modifier_is_not_sands() {
+        // E7
+        unsafe {
+            for m in [SHIFT, MOD_CTRL, MOD_ALT, MOD_SUPER] {
+                let sands = run_with(
+                    SANDS,
+                    &[Ev::P(b'k' as u32, 0), Ev::P(SPACE, m), Ev::R(SPACE)],
+                );
+                let plain = run_with(OFF, &[Ev::P(b'k' as u32, 0), Ev::P(SPACE, m & !SHIFT)]);
+                assert_eq!(sands.output, plain.output);
+                assert_eq!(sands.preedit, plain.preedit);
+                assert_eq!(sands.consumed[1], plain.consumed[1]);
+                assert_eq!(sands.forwarded[1], plain.forwarded[1]);
+                assert_eq!(*sands.consumed.last().unwrap(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn sticky_then_a_digit_or_symbol_types_both() {
+        // E8
+        unsafe {
+            for key in [b'1' as u32, b'(' as u32, b'-' as u32] {
+                let sticky = run_with(
+                    STICKY,
+                    &[Ev::P(b'k' as u32, 0), Ev::P(SEMI, 0), Ev::P(key, 0)],
+                );
+                let plain = run_with(OFF, &[Ev::P(b'k' as u32, 0), Ev::P(SEMI, 0), Ev::P(key, 0)]);
+                assert_eq!(sticky.output, plain.output);
+                assert_eq!(sticky.preedit, plain.preedit);
+            }
+            // With an empty buffer too.
+            let sticky = run_with(STICKY, &[Ev::P(SEMI, 0), Ev::P(b'(' as u32, 0)]);
+            let plain = run_with(OFF, &[Ev::P(SEMI, 0), Ev::P(b'(' as u32, 0)]);
+            assert_eq!(sticky.output, plain.output);
+            assert_eq!(sticky.output, ";(");
+        }
+    }
+
+    #[test]
+    fn sticky_then_backspace_only_cancels() {
+        // E9
+        unsafe {
+            let out = run_with(
+                STICKY,
+                &[
+                    Ev::P(b'k' as u32, 0),
+                    Ev::P(b'a' as u32, 0),
+                    Ev::P(SEMI, 0),
+                    Ev::P(BACKSPACE, 0),
+                ],
+            );
+            assert_eq!(out.preedit, "ka");
+            assert_eq!(out.output, "");
+            assert_eq!(out.consumed[3], 1);
+            assert_eq!(out.forwarded[3], 0);
+        }
+    }
+
+    #[test]
+    fn sticky_then_a_non_character_key_types_the_key_first() {
+        // E10
+        unsafe {
+            for key in [RETURN, 0xFF1B] {
+                let sticky = run_with(
+                    STICKY,
+                    &[Ev::P(b'k' as u32, 0), Ev::P(SEMI, 0), Ev::P(key, 0)],
+                );
+                let plain = run_with(OFF, &[Ev::P(b'k' as u32, 0), Ev::P(SEMI, 0), Ev::P(key, 0)]);
+                assert_eq!(
+                    sticky,
+                    Outcome {
+                        consumed: vec![1, 1, plain.consumed[2]],
+                        forwarded: plain.forwarded.clone(),
+                        ..plain
+                    }
+                );
+            }
+            // Empty buffer: `;` is committed and Enter is forwarded.
+            let out = run_with(STICKY, &[Ev::P(SEMI, 0), Ev::P(RETURN, 0)]);
+            assert_eq!(out.output, ";");
+            assert_eq!(out.consumed, vec![1, 1]);
+            assert_eq!(out.forwarded, vec![0, 1]);
+            // The trigger converts with the key typed.
+            let mut events = vec![Ev::P(SEMI, 0)];
+            events.extend(word_events("kanji"));
+            events.push(Ev::P(SEMI, 0));
+            events.push(Ev::T);
+            let mut reference = word_events("Kanji;");
+            reference.push(Ev::T);
+            let a = run_with(STICKY, &events);
+            let b = run_with(OFF, &reference);
+            assert_eq!(a.preedit, b.preedit);
+            assert_eq!(a.output, b.output);
+        }
+    }
+
+    #[test]
+    fn a_pending_sticky_key_is_shown_at_the_cursor() {
+        // E11
+        unsafe {
+            let ctx = sekka_context_new();
+            sekka_context_set_key_options(ctx, 0, SEMI, 0);
+            let out = run_events(ctx, &word_events("ka"));
+            assert_eq!(out.preedit, "ka");
+            let out = run_events(ctx, &[Ev::P(SEMI, 0)]);
+            assert_eq!(out.preedit, "ka;");
+            assert_eq!(out.cursor, 3);
+            let out = run_events(ctx, &[Ev::P(b'k' as u32, 0)]);
+            assert_eq!(out.preedit, "kaK");
+            assert_eq!(out.cursor, 3);
+            sekka_context_free(ctx);
+        }
+    }
+
+    #[test]
+    fn reset_drops_the_pending_sticky_key() {
+        // E12
+        unsafe {
+            let out = run_with(STICKY, &[Ev::P(SEMI, 0), Ev::Reset, Ev::P(b'k' as u32, 0)]);
+            assert_eq!(out.output, "");
+            assert_eq!(out.preedit, "k");
+        }
+    }
+
+    #[test]
+    fn sticky_and_sands_together_shift_once() {
+        // E14
+        unsafe {
+            let out = run_with(
+                BOTH,
+                &[
+                    Ev::P(SEMI, 0),
+                    Ev::P(SPACE, 0),
+                    Ev::P(b'k' as u32, 0),
+                    Ev::R(SPACE),
+                    Ev::P(b'a' as u32, 0),
+                ],
+            );
+            assert_eq!(out.preedit, "Ka");
+            assert_eq!(out.output, "");
+        }
+    }
+
+    #[test]
+    fn set_key_options_drops_the_held_space_and_the_pending_sticky_key() {
+        // E15
+        unsafe {
+            let ctx = sekka_context_new();
+            sekka_context_set_key_options(ctx, 1, SEMI, 0);
+            run_events(
+                ctx,
+                &[Ev::P(b'k' as u32, 0), Ev::P(SEMI, 0), Ev::P(SPACE, 0)],
+            );
+            assert_eq!(preedit_string(ctx), "k;");
+            assert_eq!(sekka_context_set_key_options(ctx, 1, SEMI, 0), 1);
+            assert_eq!(preedit_string(ctx), "k");
+            let out = run_events(ctx, &[Ev::R(SPACE), Ev::P(b'a' as u32, 0)]);
+            assert_eq!(out.consumed, vec![0, 1]);
+            assert_eq!(out.output, "");
+            assert_eq!(out.preedit, "ka");
             sekka_context_free(ctx);
         }
     }

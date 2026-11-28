@@ -14,6 +14,7 @@ pub mod conversion;
 pub mod dictionary;
 pub mod fuzzy;
 pub mod kana_romaji;
+pub mod key_options;
 pub mod romaji;
 pub mod roman_index;
 pub mod symspell;
