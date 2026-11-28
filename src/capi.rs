@@ -522,10 +522,7 @@ fn would_forward_outside_registration(active: &SekkaContext, keysym: u32, modifi
             || ctrl_letter(keysym, b'k');
         return !(staged_key && active.has_staged_candidate());
     }
-    if keysym == 0xFF08 || is_printable_ascii(keysym) {
-        return false;
-    }
-    true
+    !(keysym == 0xFF08 || is_printable_ascii(keysym))
 }
 
 /// The cursor key a keysym stands for inside the word being assembled during
