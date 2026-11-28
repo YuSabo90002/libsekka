@@ -407,8 +407,10 @@ impl RegistrationSession {
 
     /// Whether this step's `inner` shows nothing of its own: no romaji being
     /// typed, no staged candidate and no candidate window. Cursor movement
-    /// and forward deletion act on `draft` only in this case (they never
-    /// confirm or change what `inner` is showing).
+    /// and forward deletion act on `draft` only in this case; they never
+    /// confirm or change what `inner` is showing themselves - capi's
+    /// `handle_registration_key` commits it first, through the same path the
+    /// key takes outside registration, so it is idle by the time they run.
     fn inner_is_idle(&self) -> bool {
         let inner = &self.inner;
         inner.state == ConversionState::Input
@@ -1023,8 +1025,11 @@ impl SekkaContext {
     ///
     /// Acts only while the innermost step's own `inner` shows nothing (no
     /// romaji being typed, no staged candidate, no candidate window);
-    /// otherwise nothing changes and nothing is confirmed. At the end of the
-    /// word this does nothing. The cursor does not move.
+    /// otherwise nothing changes and nothing is confirmed here. The Delete key
+    /// itself never reaches this with a busy `inner`: capi's
+    /// `handle_registration_key` commits what `inner` shows into the word at
+    /// the cursor first. At the end of the word this does nothing. The cursor
+    /// does not move.
     ///
     /// # Returns
     /// true when a character was deleted, false otherwise (not registering,
@@ -1052,8 +1057,11 @@ impl SekkaContext {
     ///
     /// Acts only while the innermost step's own `inner` shows nothing (no
     /// romaji being typed, no staged candidate, no candidate window);
-    /// otherwise nothing changes and nothing is confirmed. Left at the start,
-    /// Right at the end, and Home/End when already there change nothing.
+    /// otherwise nothing changes and nothing is confirmed here. The cursor
+    /// keys themselves never reach this with a busy `inner`: capi's
+    /// `handle_registration_key` commits what `inner` shows into the word at
+    /// the cursor first. Left at the start, Right at the end, and Home/End
+    /// when already there change nothing.
     ///
     /// # Returns
     /// true when the cursor moved, false otherwise
@@ -1087,7 +1095,7 @@ impl SekkaContext {
     /// `route_key` on `active_mut()` returned 0) goes into the word at the
     /// cursor instead, and the cursor moves past it - even when the innermost step's own buffer is empty (the
     /// registration-mode counterpart of `commit_with_trailing_char`'s D-158,
-    /// but always appending since there is no per-key commit to attach to
+    /// but always inserting since there is no per-key commit to attach to
     /// here). Recurses to the innermost step exactly like `active`/
     /// `active_mut` (D-171).
     ///
@@ -6724,11 +6732,14 @@ mod tests {
         assert_eq!(ctx.registration_cursor_byte_pos(), Some(0));
     }
 
-    /// SC2/N2: while the innermost step has romaji being typed, a staged
-    /// candidate or an open candidate window, cursor movement and Delete
-    /// change nothing and confirm nothing.
+    /// The context-level precondition: while the innermost step has romaji
+    /// being typed, a staged candidate or an open candidate window,
+    /// `move_registration_cursor` and `delete_registration_draft_forward`
+    /// themselves change nothing and confirm nothing. (The cursor keys commit
+    /// that inner state first in capi's `handle_registration_key`, M007; see
+    /// its `registration_cursor_keys_commit_first_*` tests.)
     #[test]
-    fn registration_cursor_does_nothing_while_the_inner_step_is_busy() {
+    fn registration_cursor_methods_need_an_idle_inner_step() {
         let mut dict = MockDictionary::new();
         dict.add_entry("せき", "石");
         dict.add_entry("せき", "席");

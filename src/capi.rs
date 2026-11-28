@@ -538,13 +538,18 @@ fn registration_cursor_key(keysym: u32) -> Option<Option<RegistrationCursorMove>
 ///    simply a no-op (the reading is never touched and nothing is
 ///    forwarded).
 /// 4. Left/Right/Home/End/Delete with no Ctrl/Alt/Super (and their keypad
-///    twins, the same way KP_Enter accompanies Enter) move the cursor inside
-///    the innermost step's word or delete the character after it
-///    (`move_registration_cursor`/`delete_registration_draft_forward`). They
-///    act only while the innermost step's own inner context shows nothing;
-///    while romaji is being typed, a candidate is staged or the candidate
-///    window is open they are consumed and change nothing (nothing is
-///    confirmed). Never forwarded.
+///    twins, the same way KP_Enter accompanies Enter) first commit whatever
+///    the innermost step shows, through exactly the path the same key takes
+///    outside registration (`route_key`: the candidate window confirms its
+///    selected candidate, the D-12 flush commits and learns a staged
+///    candidate, romaji being typed is committed as it is, D-03), and that
+///    commit goes into the word at the cursor (the cursor moves past it).
+///    Only then do they move the cursor inside the innermost step's word or
+///    delete the character after it
+///    (`move_registration_cursor`/`delete_registration_draft_forward`), just
+///    as when the innermost step showed nothing. Never forwarded: the
+///    forward request `route_key` makes for these keys is discarded
+///    (REG-02).
 /// 5. A key that `would_forward_outside_registration` says would reach the
 ///    application outside registration is consumed and changes nothing at
 ///    all (D-177) - not even routed to the inner step, so the candidate that
@@ -562,7 +567,9 @@ fn registration_cursor_key(keysym: u32) -> Option<Option<RegistrationCursorMove>
 /// always discarded after asserting it stayed `false`: nothing typed while
 /// registering is ever forwarded to the application (REG-02), and branch 5
 /// already stops every key that would have set it before `route_key` is ever
-/// called, so it can never actually become `true` here.
+/// called, so it can never actually become `true` here. Branch 4 discards it
+/// too, without that assertion: a cursor key is one `route_key` would
+/// forward after committing, which is exactly the commit branch 4 wants.
 fn handle_registration_key(ctx: &mut SekkaContext, keysym: u32, modifiers: u32) {
     let ctrl = (modifiers & MOD_CTRL) != 0;
     let other = (modifiers & (MOD_ALT | MOD_SUPER)) != 0;
@@ -612,9 +619,20 @@ fn handle_registration_key(ctx: &mut SekkaContext, keysym: u32, modifiers: u32) 
         return;
     }
 
-    // 4. Cursor keys inside the word being assembled.
+    // 4. Cursor keys inside the word being assembled: commit what the
+    // innermost step shows at the cursor first (the same path as outside
+    // registration, forward request discarded), then move or delete.
     if !ctrl && !other {
         if let Some(action) = registration_cursor_key(keysym) {
+            let mut discarded_forward = false;
+            route_key(
+                ctx.active_mut(),
+                &mut discarded_forward,
+                keysym,
+                modifiers,
+                false,
+            );
+            ctx.absorb_registration_output();
             match action {
                 Some(motion) => {
                     ctx.move_registration_cursor(motion);
@@ -635,8 +653,8 @@ fn handle_registration_key(ctx: &mut SekkaContext, keysym: u32, modifiers: u32) 
         return;
     }
 
-    // 6. Everything else -> the inner step; a printable-ASCII miss appends
-    // to the word instead (D-177/D-158).
+    // 6. Everything else -> the inner step; a printable-ASCII miss is
+    // inserted into the word at the cursor instead (D-177/D-158).
     let mut discarded_forward = false;
     let consumed = route_key(
         ctx.active_mut(),
@@ -5312,13 +5330,9 @@ mod tests {
             assert_eq!(preedit_string(ctx), "にKa+");
             assert_eq!(sekka_context_get_preedit_cursor_pos(ctx), 5);
 
-            // While romaji is being typed the cursor keys change nothing.
-            for keysym in [0xFF51u32, 0xFF53, 0xFF50, 0xFF57, 0xFFFF] {
-                assert_eq!(sekka_context_process_key_event(ctx, keysym, 0, 0), 1);
-                assert_eq!(preedit_string(ctx), "にKa+", "keysym={:#x}", keysym);
-                assert_eq!(sekka_context_get_preedit_cursor_pos(ctx), 5);
-                assert_eq!(sekka_context_take_forward_key(ctx), 0);
-            }
+            // (What the cursor keys do while romaji is being typed, a
+            // candidate is staged or the candidate window is open is pinned
+            // by the `registration_cursor_keys_commit_first_*` tests below.)
 
             sekka_context_trigger(ctx);
             assert_eq!(preedit_string(ctx), "にか+");
@@ -5372,11 +5386,258 @@ mod tests {
         }
     }
 
+    /// Every registration cursor key (keysym, label), keypad twins included.
+    const REGISTRATION_CURSOR_KEYS: [(u32, &str); 10] = [
+        (0xFF51, "Left"),
+        (0xFF96, "KP_Left"),
+        (0xFF53, "Right"),
+        (0xFF98, "KP_Right"),
+        (0xFF50, "Home"),
+        (0xFF95, "KP_Home"),
+        (0xFF57, "End"),
+        (0xFF9C, "KP_End"),
+        (0xFFFF, "Delete"),
+        (0xFF9F, "KP_Delete"),
+    ];
+
+    /// Registration with the word `+|+` (cursor between the two `+`), the
+    /// reading か, no dictionary.
+    unsafe fn registering_with_cursor_inside_the_word() -> *mut SekkaContextFfi {
+        unsafe {
+            let ctx = make_commit_display_state();
+            sekka_context_process_key_event(ctx, b'r' as u32, 0x4, 0);
+            sekka_context_process_key_event(ctx, b'+' as u32, 0, 0);
+            sekka_context_process_key_event(ctx, b'+' as u32, 0, 0);
+            sekka_context_process_key_event(ctx, 0xFF51, 0, 0);
+            assert_eq!(preedit_string(ctx), "++");
+            assert_eq!(sekka_context_get_preedit_cursor_pos(ctx), 1);
+            ctx
+        }
+    }
+
+    /// Presses `keysym` and checks the word, the byte cursor, that the
+    /// innermost step shows nothing any more, and that nothing reached the
+    /// application (REG-02).
+    unsafe fn press_and_expect(ctx: *mut SekkaContextFfi, keysym: u32, word: &str, pos: c_int) {
+        unsafe {
+            let consumed = sekka_context_process_key_event(ctx, keysym, 0, 0);
+            assert_eq!(consumed, 1, "keysym={:#x}", keysym);
+            assert_eq!(preedit_string(ctx), word, "keysym={:#x}", keysym);
+            assert_eq!(
+                sekka_context_get_preedit_cursor_pos(ctx),
+                pos,
+                "keysym={:#x}",
+                keysym
+            );
+            let active = (&*ctx).ctx.active();
+            assert_eq!(active.get_preedit(), "", "keysym={:#x}", keysym);
+            assert!(!active.has_staged_candidate(), "keysym={:#x}", keysym);
+            assert_eq!(active.state(), ConversionState::Input);
+            assert!(sekka_context_poll_output(ctx).is_null());
+            assert_eq!(sekka_context_take_forward_key(ctx), 0);
+            assert_eq!(sekka_context_is_registering(ctx), 1);
+        }
+    }
+
+    /// M007 (SC1/E1/E2/E3): with romaji being typed, each cursor key first
+    /// commits the romaji as it is (what any other non-romaji key would
+    /// commit, D-03) at the cursor, then acts as it does on an idle step.
+    #[test]
+    fn registration_cursor_keys_commit_first_romaji_being_typed() {
+        unsafe {
+            // "+" | "Ka" | "+": after the commit the word is "+Ka+" with the
+            // cursor at 3, right after "Ka".
+            for (keysym, label) in REGISTRATION_CURSOR_KEYS {
+                let ctx = registering_with_cursor_inside_the_word();
+                sekka_context_process_key_event(ctx, b'K' as u32, 0, 0);
+                sekka_context_process_key_event(ctx, b'a' as u32, 0, 0);
+                assert_eq!(preedit_string(ctx), "+Ka+");
+                let (word, pos) = match label {
+                    "Left" | "KP_Left" => ("+Ka+", 2),
+                    "Right" | "KP_Right" => ("+Ka+", 4),
+                    "Home" | "KP_Home" => ("+Ka+", 0),
+                    "End" | "KP_End" => ("+Ka+", 4),
+                    _ => ("+Ka", 3),
+                };
+                press_and_expect(ctx, keysym, word, pos);
+                sekka_context_free(ctx);
+            }
+        }
+    }
+
+    /// M007 (SC1/E1/E2/E3): with a converted word staged, each cursor key
+    /// first commits it at the cursor (the D-12 flush), then acts. Left goes
+    /// back one character from behind the committed word, which for a
+    /// one-character word is right before it (E1).
+    #[test]
+    fn registration_cursor_keys_commit_first_a_staged_candidate() {
+        unsafe {
+            for (keysym, label) in REGISTRATION_CURSOR_KEYS {
+                let ctx = registering_with_cursor_inside_the_word();
+                sekka_context_process_key_event(ctx, b'K' as u32, 0, 0);
+                sekka_context_process_key_event(ctx, b'a' as u32, 0, 0);
+                sekka_context_trigger(ctx);
+                assert_eq!(preedit_string(ctx), "+か+");
+                assert!((&*ctx).ctx.active().has_staged_candidate());
+                let (word, pos) = match label {
+                    "Left" | "KP_Left" => ("+か+", 1),
+                    "Right" | "KP_Right" => ("+か+", 5),
+                    "Home" | "KP_Home" => ("+か+", 0),
+                    "End" | "KP_End" => ("+か+", 5),
+                    _ => ("+か", 4),
+                };
+                press_and_expect(ctx, keysym, word, pos);
+                sekka_context_free(ctx);
+            }
+        }
+    }
+
+    /// M007 (SC1/E1/E2/E3): in the candidate window each cursor key first
+    /// commits the candidate currently selected (カ, not the first candidate
+    /// か), then acts.
+    #[test]
+    fn registration_cursor_keys_commit_first_the_selected_candidate() {
+        unsafe {
+            for (keysym, label) in REGISTRATION_CURSOR_KEYS {
+                let ctx = registering_with_cursor_inside_the_word();
+                sekka_context_process_key_event(ctx, b'K' as u32, 0, 0);
+                sekka_context_process_key_event(ctx, b'a' as u32, 0, 0);
+                sekka_context_trigger(ctx);
+                sekka_context_trigger(ctx);
+                sekka_context_process_key_event(ctx, b'n' as u32, MOD_CTRL, 0);
+                assert_eq!((&*ctx).ctx.active().state(), ConversionState::Selecting);
+                assert_eq!(preedit_string(ctx), "+カ+");
+                let (word, pos) = match label {
+                    "Left" | "KP_Left" => ("+カ+", 1),
+                    "Right" | "KP_Right" => ("+カ+", 5),
+                    "Home" | "KP_Home" => ("+カ+", 0),
+                    "End" | "KP_End" => ("+カ+", 5),
+                    _ => ("+カ", 4),
+                };
+                press_and_expect(ctx, keysym, word, pos);
+                sekka_context_free(ctx);
+            }
+        }
+    }
+
+    /// M007 (E2/E5): at the end of the word, Right/End/Delete commit and
+    /// change nothing else; with nothing shown, every cursor key behaves as
+    /// in M004 and commits nothing.
+    #[test]
+    fn registration_cursor_keys_commit_first_at_the_end_and_idle() {
+        unsafe {
+            for keysym in [0xFF53u32, 0xFF57, 0xFFFF] {
+                let ctx = make_commit_display_state();
+                sekka_context_process_key_event(ctx, b'r' as u32, 0x4, 0);
+                sekka_context_process_key_event(ctx, b'+' as u32, 0, 0);
+                sekka_context_process_key_event(ctx, b'K' as u32, 0, 0);
+                sekka_context_process_key_event(ctx, b'a' as u32, 0, 0);
+                sekka_context_trigger(ctx);
+                press_and_expect(ctx, keysym, "+か", 4);
+                sekka_context_free(ctx);
+            }
+
+            let ctx = registering_with_cursor_inside_the_word();
+            for (keysym, word, pos) in [
+                (0xFF53u32, "++", 2), // Right
+                (0xFF51, "++", 1),    // Left
+                (0xFF50, "++", 0),    // Home
+                (0xFF57, "++", 2),    // End
+                (0xFF50, "++", 0),    // Home
+                (0xFFFF, "+", 0),     // Delete
+            ] {
+                press_and_expect(ctx, keysym, word, pos);
+            }
+            sekka_context_free(ctx);
+        }
+    }
+
+    /// M007 (SC1, Q3): the cursor keys learn exactly like typing the next
+    /// character does: the candidate selected in the candidate window is
+    /// recorded in the writable dictionary and comes first next time.
+    #[test]
+    fn registration_cursor_keys_commit_first_and_learn_like_the_next_character() {
+        let tmp = tempfile::tempdir().expect("failed to create a temporary directory");
+        let user_dict = Arc::new(
+            UserDict::open(tmp.path().join("user_dict"))
+                .expect("failed to open the user dictionary"),
+        );
+        user_dict.record_selection("せき", "席").unwrap();
+        user_dict.record_selection("せき", "石").unwrap();
+        let mut ctx = SekkaContext::new();
+        ctx.set_dictionaries(vec![user_dict.clone()]);
+        for ch in "Ka".chars() {
+            ctx.process_key(ch, false);
+        }
+        ctx.process_key('\0', true);
+        assert!(ctx.begin_registration());
+
+        for ch in "Seki".chars() {
+            handle_registration_key(&mut ctx, ch as u32, 0);
+        }
+        ctx.active_mut().process_key('\0', true);
+        ctx.active_mut().process_key('\0', true);
+        assert_eq!(ctx.active().state(), ConversionState::Selecting);
+        assert_eq!(ctx.active().get_preedit(), "石");
+        handle_registration_key(&mut ctx, b'n' as u32, MOD_CTRL);
+        assert_eq!(ctx.active().get_preedit(), "席");
+
+        handle_registration_key(&mut ctx, 0xFF51, 0);
+        assert_eq!(ctx.registration_word(), Some("席".to_string()));
+        assert_eq!(ctx.registration_cursor_byte_pos(), Some(0));
+        let entries = user_dict.lookup("せき").expect("lookup failed");
+        assert_eq!(entries[0].word, "席", "{:?}", entries);
+    }
+
+    /// M007 (E4): in a nested registration the cursor keys commit and move
+    /// in the innermost step only; the outer step's word and its frozen
+    /// staged candidate are untouched until the inner step is registered.
+    #[test]
+    fn registration_cursor_keys_commit_first_in_the_innermost_step_only() {
+        unsafe {
+            let ctx = sekka_context_new();
+            for ch in "Sekka".chars() {
+                sekka_context_process_key_event(ctx, ch as u32, 0, 0);
+            }
+            sekka_context_trigger(ctx);
+            sekka_context_process_key_event(ctx, b'r' as u32, 0x4, 0);
+            sekka_context_process_key_event(ctx, b'+' as u32, 0, 0);
+            for ch in "Seki".chars() {
+                sekka_context_process_key_event(ctx, ch as u32, 0, 0);
+            }
+            sekka_context_trigger(ctx);
+            sekka_context_process_key_event(ctx, b'r' as u32, 0x4, 0);
+            assert_eq!(reg_prompt_string(ctx), "せき 登録 ");
+
+            sekka_context_process_key_event(ctx, b'#' as u32, 0, 0);
+            for ch in "Ishi".chars() {
+                sekka_context_process_key_event(ctx, ch as u32, 0, 0);
+            }
+            sekka_context_trigger(ctx);
+            assert_eq!(preedit_string(ctx), "#いし");
+
+            // Home commits いし in the nested step, then goes to its start.
+            press_and_expect(ctx, 0xFF50, "#いし", 0);
+            assert_eq!(reg_prompt_string(ctx), "せき 登録 ");
+
+            // Enter registers exactly the nested word into the outer word at
+            // the outer cursor; the outer word was untouched meanwhile.
+            sekka_context_process_key_event(ctx, 0xFF0D, 0, 0);
+            assert_eq!(reg_prompt_string(ctx), "登録 ");
+            assert_eq!(preedit_string(ctx), "+#いし");
+            assert!(sekka_context_poll_output(ctx).is_null());
+
+            sekka_context_free(ctx);
+        }
+    }
+
     /// D-177: keys that would reach the application outside registration
-    /// (Tab, arrows, Home, End, Delete, F keys, Ctrl + a letter not in the
-    /// D-09 table, and every Alt/Super-modified key) are consumed and
-    /// change nothing during registration - not even the innermost step's
-    /// own staged candidate, which stays uncommitted throughout.
+    /// (Tab, F keys, Ctrl + a letter not in the D-09 table, and every
+    /// Alt/Super-modified key) are consumed and change nothing during
+    /// registration - not even the innermost step's own staged candidate,
+    /// which stays uncommitted throughout. The unmodified arrow keys, Home,
+    /// End and Delete are the registration cursor keys instead (M004), which
+    /// commit first (M007, `registration_cursor_keys_commit_first_*`).
     #[test]
     fn keys_forwarded_outside_registration_do_nothing_during_registration() {
         unsafe {
@@ -5390,10 +5651,6 @@ mod tests {
 
             for (keysym, modifiers) in [
                 (0xFF09u32, 0u32),      // Tab
-                (0xFF53u32, 0u32),      // Right
-                (0xFF50u32, 0u32),      // Home
-                (0xFF57u32, 0u32),      // End
-                (0xFFFFu32, 0u32),      // Delete
                 (0xFFBEu32, 0u32),      // F1
                 (b'b' as u32, 0x4u32),  // Ctrl-B, not in the D-09 table
                 (b'm' as u32, 0x4u32),  // Ctrl-M, outside the candidate window

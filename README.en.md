@@ -49,7 +49,9 @@ During word registration, the word being registered has a cursor. ← and → mo
 character at a time and Home and End to the start and the end (including the same keys on the
 keypad), and input and conversion results are inserted at the cursor. BackSpace deletes the
 character before the cursor and Delete the character after it. While romaji is half-typed or
-a conversion is in progress, these keys do nothing.
+a conversion is in progress, these keys first commit at the cursor what typing the next
+character would commit (during reselection, the selected candidate), and then move (Delete
+deletes the character after the cursor).
 
 ## Structure
 
