@@ -1449,6 +1449,56 @@ impl SekkaContext {
         self.select_first_of(&[CandidateKind::AlphabetZenkaku])
     }
 
+    /// In the commit display state, switches the staged candidate to the first
+    /// candidate of the given kind without opening the candidate window (M008)
+    ///
+    /// Only `last_commit`'s `index` and `text` (and the preedit) change: nothing is
+    /// committed and nothing is learned here. The switched word is committed later
+    /// by the single D-12 flush exactly like any staged candidate, so learning
+    /// follows that candidate's own `learn_pair` (generated hiragana/katakana carry
+    /// none), the same as picking it in the candidate window. A second Ctrl-J
+    /// starts reselection from the switched candidate (`begin_reselect` reads
+    /// `last_commit.index`), and BackSpace still reverts to the original romaji
+    /// (D-160, `raw_romaji` is untouched). When no candidate of that kind exists,
+    /// nothing changes.
+    ///
+    /// # Returns
+    /// true in the commit display state (a staged candidate, outside the
+    /// Selecting state), whether or not the staged candidate changed; false
+    /// otherwise
+    fn restage_first_of(&mut self, kinds: &[CandidateKind]) -> bool {
+        if self.state != ConversionState::Input {
+            return false;
+        }
+        let Some(last) = self.last_commit.as_mut() else {
+            return false;
+        };
+        if let Some(index) = last.candidates.iter().position(|c| kinds.contains(&c.kind)) {
+            last.index = index;
+            last.text = last.candidates[index].display.clone();
+            self.preedit = last.text.clone();
+        }
+        debug_assert!(
+            self.romaji_buffer.is_empty(),
+            "the romaji buffer is empty in the commit display state (revised D-08)"
+        );
+        true
+    }
+
+    /// In the commit display state, switches the staged candidate to the hiragana
+    /// candidate without opening the candidate window (Ctrl-U right after Ctrl-J,
+    /// M008). See `restage_first_of` for the return value.
+    pub fn restage_hiragana(&mut self) -> bool {
+        self.restage_first_of(&[CandidateKind::Hiragana])
+    }
+
+    /// In the commit display state, switches the staged candidate to the katakana
+    /// candidate without opening the candidate window (Ctrl-I/Ctrl-K right after
+    /// Ctrl-J, M008). See `restage_first_of` for the return value.
+    pub fn restage_katakana(&mut self) -> bool {
+        self.restage_first_of(&[CandidateKind::Katakana])
+    }
+
     /// Converts and places the first candidate in the preedit (Ctrl-J with a non-empty
     /// romaji buffer, revised D-08)
     ///
@@ -4583,6 +4633,69 @@ mod tests {
         assert_eq!(
             recommitted, "幹事",
             "learning should have promoted 幹事 to first, unlike part (1)"
+        );
+    }
+
+    #[test]
+    fn staged_kana_switch_commits_nothing_and_records_no_learning() {
+        // M008 (N3): restage_hiragana/restage_katakana in the commit display
+        // state only change the staged candidate. Nothing is output at the
+        // switch, and the flush that later commits the generated kana records
+        // nothing (generated candidates carry no learn_pair), the same as
+        // picking that candidate in the candidate window. Part (2) is the
+        // contrast: flushing the dictionary candidate does learn, so the
+        // lookup would catch a learning switch.
+        let mut master = MockDictionary::new();
+        master.add_entry("かんじ", "漢字");
+
+        let tmp = tempfile::tempdir().expect("failed to create a temporary directory");
+        let user_dict = Arc::new(
+            UserDict::open(tmp.path().join("user_dict"))
+                .expect("failed to open the user dictionary"),
+        );
+
+        let mut ctx = SekkaContext::new();
+        ctx.set_dictionaries(vec![Arc::new(master), user_dict.clone()]);
+
+        // (1) Switch to hiragana, then katakana, then flush: カンジ is
+        // committed only at the flush, and nothing is learned.
+        for ch in "Kanji".chars() {
+            ctx.process_key(ch, false);
+        }
+        assert!(ctx.process_key('\0', true));
+        assert_eq!(ctx.get_preedit(), "漢字");
+        assert!(ctx.restage_hiragana());
+        assert_eq!(ctx.get_preedit(), "かんじ");
+        assert!(ctx.poll_output().is_none(), "the switch must not commit");
+        assert!(ctx.restage_katakana());
+        assert_eq!(ctx.get_preedit(), "カンジ");
+        assert!(ctx.poll_output().is_none(), "the switch must not commit");
+        assert_eq!(ctx.state(), ConversionState::Input);
+        assert!(ctx.get_candidates().is_empty());
+        assert!(ctx.flush_last_commit());
+        assert_eq!(ctx.poll_output(), Some("カンジ".to_string()));
+        assert!(
+            user_dict
+                .lookup("かんじ")
+                .expect("lookup failed")
+                .is_empty(),
+            "the switched (generated) candidate must not be learned"
+        );
+        ctx.reset();
+
+        // (2) Contrast: flushing the dictionary candidate does learn.
+        for ch in "Kanji".chars() {
+            ctx.process_key(ch, false);
+        }
+        assert!(ctx.process_key('\0', true));
+        assert!(ctx.flush_last_commit());
+        assert_eq!(ctx.poll_output(), Some("漢字".to_string()));
+        assert!(
+            !user_dict
+                .lookup("かんじ")
+                .expect("lookup failed")
+                .is_empty(),
+            "flushing the dictionary candidate should have been learned"
         );
     }
 

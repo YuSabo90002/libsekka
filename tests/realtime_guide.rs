@@ -359,8 +359,11 @@ fn ctrl_g_with_nothing_passes_through_and_closes_the_window() {
 
 #[test]
 fn escape_and_q_while_reselecting_keep_the_window_open() {
-    // D-231: Esc and `q` cancel reselection but do not stop the guide.
-    // Keys: Ctrl-J, Nihongo, Ctrl-J, Ctrl-J, Esc, Eigo, Ctrl-J, Ctrl-J, q, Nihongo.
+    // D-231: Esc cancels reselection but does not stop the guide. M008: `q` is no
+    // longer a cancel key; it confirms the selected candidate and starts new romaji,
+    // and the guide keeps running.
+    // Keys: Ctrl-J, Nihongo, Ctrl-J, Ctrl-J, Esc, Eigo, Ctrl-J, Ctrl-J, q, BackSpace,
+    // Nihongo.
     let mut s = Session::new();
     s.trigger();
     s.typ("Nihongo");
@@ -375,7 +378,11 @@ fn escape_and_q_while_reselecting_keep_the_window_open() {
     assert!(s.trigger());
     assert!(s.press(u32::from(b'q'), 0));
     assert_eq!(s.candidate_count(), 0);
+    assert_eq!(s.commits.last().map(String::as_str), Some("英語"));
+    assert_eq!(s.preedit(), "q");
     assert!(s.remaining_ms() > 0);
+    assert!(s.press(0xFF08, 0));
+    assert_eq!(s.preedit(), "");
     s.typ("Nihongo");
     assert_eq!(s.guide(), "[日本語]");
 }
