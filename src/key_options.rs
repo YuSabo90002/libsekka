@@ -41,6 +41,15 @@ pub fn is_valid_sticky_keysym(keysym: u32) -> bool {
     (0x21..=0x7E).contains(&keysym) && !(keysym as u8).is_ascii_alphanumeric()
 }
 
+/// Whether `keysym` is accepted as the hint key (M012)
+///
+/// Accepts printable ASCII from `!` (0x21) to `~` (0x7E) except the digits, the
+/// letters, `-` (the long vowel mark), `/` (the romaji separator) and `>` (the
+/// prefix/suffix marker). 0 (hints off) is not a key and is rejected here.
+pub fn is_valid_hint_keysym(keysym: u32) -> bool {
+    is_valid_sticky_keysym(keysym) && !matches!(keysym, 0x2D | 0x2F | 0x3E)
+}
+
 /// The options set by the frontend
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct KeyOptions {

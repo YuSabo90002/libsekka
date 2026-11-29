@@ -13,6 +13,7 @@ pub mod context;
 pub mod conversion;
 pub mod dictionary;
 pub mod fuzzy;
+pub mod hint;
 pub mod kana_romaji;
 pub mod key_options;
 pub mod romaji;

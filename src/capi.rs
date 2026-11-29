@@ -23,7 +23,7 @@ use crate::context::{ConversionState, RegistrationCursorMove, SekkaContext};
 use crate::dictionary::immutable_dict::ImmutableFileDict;
 use crate::dictionary::user_dict::UserDict;
 use crate::dictionary::{DictError, Dictionary};
-use crate::key_options::{KeyState, PressAction, ReleaseAction};
+use crate::key_options::{is_valid_hint_keysym, KeyState, PressAction, ReleaseAction};
 
 /// Helper that recognizes a Ctrl + letter key
 ///
@@ -391,6 +391,15 @@ fn dispatch_input(
         return 1;
     }
 
+    // M012: a hint key that is not a romaji character (`+` and the like) is
+    // buffered only after a body that can take a hint, or after an earlier hint
+    // key; anywhere else it takes the D-158 path below as before. A hint key that
+    // is a romaji character (`;`) was buffered above, as always.
+    if !ctrl && !other && is_printable_ascii(keysym) && ctx.accepts_hint_key(keysym as u8 as char) {
+        ctx.process_key(keysym as u8 as char, false);
+        return 1;
+    }
+
     // D-158: a printable ASCII key that is not `is_romaji_char` (space, `+`, `(`,
     // `=`, `` ` `` and so on) is appended to whatever this key event commits (the
     // romaji buffer, or the commit-display word the D-12 flush above already
@@ -716,6 +725,25 @@ pub struct SekkaContextFfi {
     forward_key: bool,
     /// SandS and sticky shift (M010), applied before the existing key handling
     keys: KeyState,
+    /// The hint key accepted by `sekka_context_set_hint_key` (M012), or 0 when
+    /// hints are off. It is in effect only while it differs from the sticky
+    /// shift key (`apply_hint_key`).
+    hint_keysym: u32,
+}
+
+impl SekkaContextFfi {
+    /// Hands the hint key in effect to the context (M012)
+    ///
+    /// Called by both `sekka_context_set_hint_key` and
+    /// `sekka_context_set_key_options`, so the result does not depend on which
+    /// is called last: a hint key equal to the sticky shift key is not in
+    /// effect, and sticky shift keeps the key.
+    fn apply_hint_key(&mut self) {
+        let key = self.hint_keysym;
+        let in_effect = key != 0 && key != self.keys.options().sticky_keysym;
+        self.ctx
+            .set_hint_key(in_effect.then_some(key as u8 as char));
+    }
 }
 
 /// Dictionary handle for the FFI (an opaque pointer)
@@ -748,6 +776,7 @@ pub extern "C" fn sekka_context_new() -> *mut SekkaContextFfi {
             ctx: SekkaContext::new(),
             forward_key: false,
             keys: KeyState::new(),
+            hint_keysym: 0,
         });
         Box::into_raw(ffi)
     })
@@ -827,10 +856,63 @@ pub unsafe extern "C" fn sekka_context_set_key_options(
     }
     catch_unwind(std::panic::AssertUnwindSafe(|| {
         let ctx = unsafe { &mut *ctx };
-        if ctx
-            .keys
-            .set_options(sands_enabled != 0, sticky_keysym, space_is_trigger != 0)
-        {
+        let applied =
+            ctx.keys
+                .set_options(sands_enabled != 0, sticky_keysym, space_is_trigger != 0);
+        // M012: the hint key is in effect only while it differs from the sticky key.
+        ctx.apply_hint_key();
+        if applied {
+            1
+        } else {
+            0
+        }
+    }))
+    .unwrap_or(0)
+}
+
+/// Sets the hint key that narrows the candidates (M012, ddskk's skk-hint)
+///
+/// With a hint key, `Kandou;aida` + Ctrl-J converts `Kandou` and keeps only the
+/// candidates that share a character with a candidate of the hint reading
+/// `aida` (exact headword match in every dictionary), in their order. This
+/// applies only when the part before the first hint key starts with an
+/// uppercase letter, has no okurigana and has kana; any other input converts as
+/// before. When no candidate stays, the body's candidates are used as they are.
+/// A hint key that is not a romaji character (`+` and the like) is buffered only
+/// after such a body; elsewhere it keeps its existing handling.
+///
+/// # Arguments
+/// * `ctx` - pointer to the input context
+/// * `hint_keysym` - 0 turns hints off; otherwise the keysym of the hint key,
+///   which must be printable ASCII from 0x21 to 0x7E other than a digit, a
+///   letter, `-`, `/` or `>`
+///
+/// A hint key equal to the sticky shift key of `sekka_context_set_key_options`
+/// is not in effect (sticky shift keeps the key), whichever is called last. A
+/// new context starts as if called with 0. Nothing else changes: the romaji
+/// typed so far, the candidates, a held Space and a pending sticky key stay, and
+/// the key in effect at the next Ctrl-J decides.
+///
+/// # Returns
+/// 1 when the value was applied (0 included). 0 for a NULL pointer or on panic.
+/// 0 also when `hint_keysym` is not accepted: hints are then turned off.
+///
+/// # Safety
+/// `ctx` must be NULL or an unfreed pointer returned by `sekka_context_new`.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_context_set_hint_key(
+    ctx: *mut SekkaContextFfi,
+    hint_keysym: u32,
+) -> c_int {
+    if ctx.is_null() {
+        return 0;
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = unsafe { &mut *ctx };
+        let valid = hint_keysym == 0 || is_valid_hint_keysym(hint_keysym);
+        ctx.hint_keysym = if valid { hint_keysym } else { 0 };
+        ctx.apply_hint_key();
+        if valid {
             1
         } else {
             0
@@ -7401,6 +7483,463 @@ mod tests {
             assert_eq!(out.output, "");
             assert_eq!(out.preedit, "ka");
             sekka_context_free(ctx);
+        }
+    }
+
+    // === M012: narrowing the candidates with a hint through the C ABI ===
+
+    const CTRL: u32 = 0x4;
+    const ESCAPE: u32 = 0xFF1B;
+    const PLUS: u32 = b'+' as u32;
+
+    /// The small dictionary shaped like SKK-JISYO.L for the hint tests
+    fn hint_dict_entries() -> Vec<(&'static str, Vec<DictEntry>)> {
+        let words = |list: &[&str]| list.iter().map(|w| DictEntry::new(*w)).collect();
+        vec![
+            (
+                "かんどう",
+                words(&["感動", "勘当", "完動", "間道", "官道", "貫道"]),
+            ),
+            (
+                "あいだ",
+                words(&["間", "相田", "愛田", "藍田", "会田", "合田", "英田"]),
+            ),
+            ("わ", words(&["和", "輪", "環", "話", "羽"])),
+            ("へいわ", words(&["平和"])),
+            ("かんあつ", words(&["感圧", "缶圧"])),
+            ("かんじ", words(&["漢字", "幹事"])),
+        ]
+    }
+
+    /// A context on the hint dictionary with the given hint key and key options
+    ///
+    /// `hint_first` decides which of the two setters is called first.
+    unsafe fn hint_context(
+        hint: u32,
+        options: (c_int, u32, c_int),
+        hint_first: bool,
+    ) -> RealDictHandles {
+        unsafe {
+            let handles = context_with_real_dicts(&hint_dict_entries());
+            let ctx = handles.ctx;
+            if hint_first {
+                assert_eq!(sekka_context_set_hint_key(ctx, hint), 1);
+            }
+            assert_eq!(
+                sekka_context_set_key_options(ctx, options.0, options.1, options.2),
+                1
+            );
+            if !hint_first {
+                assert_eq!(sekka_context_set_hint_key(ctx, hint), 1);
+            }
+            handles
+        }
+    }
+
+    unsafe fn free_handles(handles: RealDictHandles) {
+        unsafe {
+            sekka_context_free(handles.ctx);
+            sekka_free_dictionary(handles.master_dict);
+            sekka_free_dictionary(handles.user_dict);
+        }
+    }
+
+    /// Every candidate of the open candidate window
+    unsafe fn window_candidates(ctx: *mut SekkaContextFfi) -> Vec<String> {
+        unsafe {
+            let total = sekka_context_get_candidate_count(ctx);
+            let mut buf: Vec<*mut c_char> = vec![ptr::null_mut(); total.max(1) as usize];
+            let count = sekka_context_get_candidates(ctx, buf.as_mut_ptr(), total.max(1), 0);
+            let list = buf[..count as usize]
+                .iter()
+                .map(|&p| CStr::from_ptr(p).to_str().unwrap().to_string())
+                .collect();
+            sekka_free_candidate_list(buf.as_mut_ptr(), count);
+            list
+        }
+    }
+
+    /// What one conversion shows: the staged first candidate, the whole
+    /// candidate window of the reselection and what Enter commits
+    #[derive(Debug, PartialEq)]
+    struct Converted {
+        staged: String,
+        candidates: Vec<String>,
+        committed: String,
+    }
+
+    /// Types `word` (each key must be consumed), converts it, opens the
+    /// reselection, commits the first candidate and resets the context
+    unsafe fn convert_word(ctx: *mut SekkaContextFfi, word: &str) -> Converted {
+        unsafe {
+            for ch in word.chars() {
+                assert_eq!(sekka_context_process_key_event(ctx, ch as u32, 0, 0), 1);
+            }
+            sekka_context_trigger(ctx);
+            let staged = preedit_string(ctx);
+            sekka_context_trigger(ctx);
+            let candidates = window_candidates(ctx);
+            sekka_context_process_key_event(ctx, ESCAPE, 0, 0);
+            sekka_context_process_key_event(ctx, RETURN, 0, 0);
+            sekka_context_take_forward_key(ctx);
+            let mut committed = String::new();
+            while let Some(out) = take_output(ctx) {
+                committed.push_str(&out);
+            }
+            sekka_context_reset(ctx);
+            Converted {
+                staged,
+                candidates,
+                committed,
+            }
+        }
+    }
+
+    /// The candidates without the two alphabet candidates (the last two)
+    fn without_alphabet(candidates: &[String]) -> Vec<String> {
+        candidates[..candidates.len() - 2].to_vec()
+    }
+
+    #[test]
+    fn set_hint_key_accepts_and_rejects_values() {
+        // SC5, E12
+        unsafe {
+            assert_eq!(sekka_context_set_hint_key(ptr::null_mut(), SEMI), 0);
+            assert_eq!(sekka_context_set_hint_key(ptr::null_mut(), 0), 0);
+            let ctx = sekka_context_new();
+            assert_eq!(sekka_context_set_hint_key(ctx, SEMI), 1);
+            assert_eq!(sekka_context_set_hint_key(ctx, PLUS), 1);
+            assert_eq!(sekka_context_set_hint_key(ctx, 0), 1);
+            for bad in [
+                b'a' as u32,
+                b'A' as u32,
+                b'1' as u32,
+                SPACE,
+                b'-' as u32,
+                b'/' as u32,
+                b'>' as u32,
+                0x7F,
+                0x20AC,
+            ] {
+                assert_eq!(sekka_context_set_hint_key(ctx, SEMI), 1);
+                assert_eq!(sekka_context_set_hint_key(ctx, bad), 0, "{:#x}", bad);
+                assert_eq!((*ctx).ctx.hint_key(), None, "{:#x}", bad);
+            }
+            sekka_context_free(ctx);
+        }
+    }
+
+    #[test]
+    fn set_hint_key_changes_nothing_else() {
+        unsafe {
+            let ctx = sekka_context_new();
+            sekka_context_set_key_options(ctx, 1, SEMI, 0);
+            run_events(ctx, &[Ev::P(b'k' as u32, 0), Ev::P(SEMI, 0)]);
+            assert_eq!(preedit_string(ctx), "k;");
+            assert_eq!(sekka_context_set_hint_key(ctx, PLUS), 1);
+            assert_eq!(preedit_string(ctx), "k;");
+            let out = run_events(ctx, &[Ev::P(b'a' as u32, 0)]);
+            assert_eq!(out.preedit, "kA");
+            sekka_context_free(ctx);
+        }
+    }
+
+    #[test]
+    fn a_hint_narrows_the_body_candidates_in_their_order() {
+        // SC1, E4, E5, E7
+        unsafe {
+            let handles = hint_context(SEMI, OFF, true);
+            let ctx = handles.ctx;
+            let body = convert_word(ctx, "Kandou");
+            let hinted = convert_word(ctx, "Kandou;aida");
+            assert_eq!(hinted.staged, "間道");
+            assert_eq!(hinted.candidates, vec!["間道"]);
+            let expected: Vec<String> = body
+                .candidates
+                .iter()
+                .filter(|c| c.chars().any(|ch| "間相田愛藍会合英".contains(ch)))
+                .cloned()
+                .collect();
+            assert_eq!(hinted.candidates, expected);
+            assert_eq!(hinted.committed, "間道");
+            assert_eq!(convert_word(ctx, "Kandou;Aida"), hinted);
+
+            let wa = convert_word(ctx, "Wa;heiwa");
+            assert_eq!(wa.staged, "和");
+            assert_eq!(wa.candidates, vec!["和"]);
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn a_hint_that_keeps_nothing_leaves_the_body_candidates() {
+        // SC2, E1, E3, E6, E8, E9
+        unsafe {
+            let handles = hint_context(SEMI, OFF, true);
+            let ctx = handles.ctx;
+            let body = convert_word(ctx, "Kandou");
+            for typed in [
+                "Kandou;heiwa",
+                "Kandou;kanji",
+                "Kandou;nainai",
+                "Kandou;",
+                "Kandou;aid",
+                "Kandou;ai;da",
+            ] {
+                // Exactly the list of `Kandou`, alphabet candidates included.
+                let got = convert_word(ctx, typed);
+                assert_eq!(got, body, "{}", typed);
+                assert_eq!(got.candidates.last().unwrap(), "Kandou");
+            }
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn inputs_outside_the_hint_scope_convert_as_with_hints_off() {
+        // SC3, E2, N1
+        unsafe {
+            let on = hint_context(SEMI, OFF, true);
+            let off = hint_context(0, OFF, true);
+            for typed in [
+                "kandou;aida",
+                "OkonaU;aida",
+                "kanJi;aida",
+                "12;34",
+                "K;aida",
+            ] {
+                assert_eq!(
+                    convert_word(on.ctx, typed),
+                    convert_word(off.ctx, typed),
+                    "{}",
+                    typed
+                );
+            }
+            free_handles(on);
+            free_handles(off);
+        }
+    }
+
+    #[test]
+    fn a_hint_key_equal_to_the_sticky_key_leaves_it_to_sticky_shift() {
+        // SC5, E13, N8
+        unsafe {
+            for hint_first in [true, false] {
+                let both = hint_context(SEMI, STICKY, hint_first);
+                let sticky_only = hint_context(0, STICKY, true);
+                let ctx = both.ctx;
+                let typed = convert_word(ctx, ";kanji");
+                assert_eq!(typed.staged, "漢字");
+                assert_eq!(typed, convert_word(ctx, "Kanji"));
+                let not_narrowed = convert_word(ctx, "Kandou;aida");
+                assert_eq!(not_narrowed, convert_word(sticky_only.ctx, "Kandou;aida"));
+                assert_ne!(not_narrowed.candidates, vec!["間道"]);
+                free_handles(both);
+                free_handles(sticky_only);
+            }
+            // Sticky shift on another key: the hint works again.
+            let handles = hint_context(SEMI, (0, b':' as u32, 0), false);
+            assert_eq!(
+                convert_word(handles.ctx, "Kandou;aida").candidates,
+                vec!["間道"]
+            );
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn the_hint_key_at_ctrl_j_decides() {
+        // E14
+        unsafe {
+            let handles = hint_context(SEMI, OFF, true);
+            let ctx = handles.ctx;
+            let body = convert_word(ctx, "Kandou");
+            for ch in "Kandou;aida".chars() {
+                sekka_context_process_key_event(ctx, ch as u32, 0, 0);
+            }
+            assert_eq!(sekka_context_set_hint_key(ctx, 0), 1);
+            sekka_context_trigger(ctx);
+            sekka_context_trigger(ctx);
+            let got = window_candidates(ctx);
+            assert_ne!(without_alphabet(&got), vec!["間道"]);
+            assert_ne!(got, body.candidates);
+            sekka_context_reset(ctx);
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn the_guide_shows_the_narrowed_first_candidate() {
+        // SC4
+        unsafe {
+            let handles = hint_context(SEMI, OFF, true);
+            let ctx = handles.ctx;
+            // A trigger with nothing typed opens the guide window.
+            sekka_context_trigger(ctx);
+            for ch in "Kandou;aida".chars() {
+                sekka_context_process_key_event(ctx, ch as u32, 0, 0);
+            }
+            assert_eq!(preedit_string(ctx), "Kandou;aida");
+            let guide = sekka_context_get_guide(ctx);
+            assert_eq!(CStr::from_ptr(guide).to_str().unwrap(), "[間道]");
+            sekka_free_string(guide);
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn learning_and_registration_use_only_the_body_reading() {
+        // SC4, N3
+        unsafe {
+            let handles = hint_context(SEMI, OFF, true);
+            let ctx = handles.ctx;
+            let user = &(*handles.user_dict).dict;
+            assert_eq!(convert_word(ctx, "Kandou;aida").committed, "間道");
+            let learned = user.lookup("かんどう").expect("lookup failed");
+            assert_eq!(learned[0].word, "間道", "{:?}", learned);
+            for reading in ["あいだ", "かんどうあいだ"] {
+                assert!(user.lookup(reading).unwrap().is_empty(), "{}", reading);
+            }
+
+            // Ctrl-R during the reselection registers under the body reading.
+            for ch in "Kandou;aida".chars() {
+                sekka_context_process_key_event(ctx, ch as u32, 0, 0);
+            }
+            sekka_context_trigger(ctx);
+            sekka_context_trigger(ctx);
+            assert_eq!(
+                sekka_context_process_key_event(ctx, b'R' as u32, CTRL, 0),
+                1
+            );
+            assert_eq!(reg_reading_string(ctx), "かんどう");
+            for ch in "Ai".chars() {
+                sekka_context_process_key_event(ctx, ch as u32, 0, 0);
+            }
+            sekka_context_process_key_event(ctx, RETURN, 0, 0);
+            assert_eq!(sekka_context_is_registering(ctx), 0);
+            assert_eq!(take_output(ctx).as_deref(), Some("Ai"));
+            let registered = user.lookup("かんどう").unwrap();
+            assert!(
+                registered.iter().any(|e| e.word == "Ai"),
+                "{:?}",
+                registered
+            );
+            for reading in ["あいだ", "かんどうあいだ"] {
+                assert!(user.lookup(reading).unwrap().is_empty(), "{}", reading);
+            }
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn kind_switches_backspace_and_the_window_keys_with_a_hint() {
+        // SC4, E10, E11
+        unsafe {
+            let handles = hint_context(SEMI, OFF, true);
+            let ctx = handles.ctx;
+            let type_and_convert = |ctx| {
+                for ch in "Kandou;aida".chars() {
+                    sekka_context_process_key_event(ctx, ch as u32, 0, 0);
+                }
+                sekka_context_trigger(ctx);
+            };
+
+            // Right after Ctrl-J: Ctrl-U, Ctrl-I and Ctrl-K pick the body's kana.
+            type_and_convert(ctx);
+            assert_eq!(
+                sekka_context_process_key_event(ctx, b'U' as u32, CTRL, 0),
+                1
+            );
+            assert_eq!(preedit_string(ctx), "かんどう");
+            assert_eq!(
+                sekka_context_process_key_event(ctx, b'K' as u32, CTRL, 0),
+                1
+            );
+            assert_eq!(preedit_string(ctx), "カンドウ");
+            sekka_context_reset(ctx);
+            type_and_convert(ctx);
+            assert_eq!(
+                sekka_context_process_key_event(ctx, b'I' as u32, CTRL, 0),
+                1
+            );
+            assert_eq!(preedit_string(ctx), "カンドウ");
+            sekka_context_reset(ctx);
+
+            // In the reselection: Ctrl-J, Ctrl-N and Ctrl-P stay in the narrowed
+            // list, Esc and Ctrl-G go back to its first candidate.
+            type_and_convert(ctx);
+            sekka_context_trigger(ctx);
+            assert_eq!(window_candidates(ctx), vec!["間道"]);
+            sekka_context_trigger(ctx);
+            assert_eq!(preedit_string(ctx), "間道");
+            sekka_context_process_key_event(ctx, b'N' as u32, CTRL, 0);
+            assert_eq!(preedit_string(ctx), "間道");
+            sekka_context_process_key_event(ctx, b'P' as u32, CTRL, 0);
+            assert_eq!(preedit_string(ctx), "間道");
+            sekka_context_process_key_event(ctx, ESCAPE, 0, 0);
+            assert_eq!(preedit_string(ctx), "間道");
+            sekka_context_trigger(ctx);
+            sekka_context_process_key_event(ctx, b'G' as u32, CTRL, 0);
+            assert_eq!(preedit_string(ctx), "間道");
+
+            // Ctrl-L, Ctrl-E, Ctrl-U and Ctrl-K in the reselection.
+            sekka_context_trigger(ctx);
+            assert_eq!(
+                sekka_context_process_key_event(ctx, b'L' as u32, CTRL, 0),
+                1
+            );
+            assert_eq!(preedit_string(ctx), "Kandou;aida");
+            assert_eq!(
+                sekka_context_process_key_event(ctx, b'E' as u32, CTRL, 0),
+                1
+            );
+            assert_eq!(preedit_string(ctx), "Ｋａｎｄｏｕ；ａｉｄａ");
+            assert_eq!(
+                sekka_context_process_key_event(ctx, b'U' as u32, CTRL, 0),
+                1
+            );
+            assert_eq!(preedit_string(ctx), "かんどう");
+            assert_eq!(
+                sekka_context_process_key_event(ctx, b'K' as u32, CTRL, 0),
+                1
+            );
+            assert_eq!(preedit_string(ctx), "カンドウ");
+            assert_eq!(
+                sekka_context_process_key_event(ctx, b'A' as u32, CTRL, 0),
+                1
+            );
+            assert_eq!(preedit_string(ctx), "感動");
+
+            // BackSpace in the reselection reverts to the typed romaji minus one.
+            assert_eq!(sekka_context_process_key_event(ctx, BACKSPACE, 0, 0), 1);
+            assert_eq!(preedit_string(ctx), "Kandou;aid");
+            assert_eq!(sekka_context_is_registering(ctx), 0);
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn a_hint_key_outside_the_romaji_characters_is_buffered_only_after_a_body() {
+        // SC3, N1
+        unsafe {
+            let handles = hint_context(PLUS, OFF, true);
+            let ctx = handles.ctx;
+            assert_eq!(convert_word(ctx, "Kandou+ai+da").staged, "感動");
+            let hinted = convert_word(ctx, "Kandou+aida");
+            assert_eq!(hinted.candidates, vec!["間道"]);
+
+            // Anywhere else `+` commits with the buffer, as before.
+            for prefix in ["kandou", "OkonaU", "12", "K"] {
+                for ch in prefix.chars() {
+                    sekka_context_process_key_event(ctx, ch as u32, 0, 0);
+                }
+                assert_eq!(sekka_context_process_key_event(ctx, PLUS, 0, 0), 1);
+                assert_eq!(take_output(ctx), Some(format!("{}+", prefix)));
+                assert_eq!(preedit_string(ctx), "");
+            }
+            // With nothing typed it is not consumed.
+            assert_eq!(sekka_context_process_key_event(ctx, PLUS, 0, 0), 0);
+            free_handles(handles);
         }
     }
 }

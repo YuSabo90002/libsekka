@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use crate::dictionary::{DictError, Dictionary, DictionaryMode, RomanKey};
 use crate::fuzzy::{fuzzy_filter_roman, FuzzySearchConfig};
+use crate::hint;
 use crate::romaji::romaji_to_kana;
 use crate::roman_index;
 use crate::symspell;
@@ -100,7 +101,7 @@ fn okuri_key_suffix(okuri_romaji: &str) -> Option<char> {
 /// master and user dictionaries, so it is folded at merge time.
 ///
 /// Deduplication is confined to this scope (dictionary-derived candidates). The four
-/// fallback candidates `build_candidate_list` appends - hiragana, katakana,
+/// fallback candidates `build_candidate_list_for` appends - hiragana, katakana,
 /// full-width alphabet and half-width alphabet - are excluded (spec.md:228-229
 /// requires at least four, and the Ctrl-U/I/K/L/E direct switches of D-09 would no
 /// longer be able to point at the first candidate of each kind).
@@ -300,6 +301,21 @@ struct LastCommit {
     /// refuses registration on those, in a later plan). `confirm` carries this
     /// value over exactly like `raw_romaji`.
     reading: String,
+    /// The body's candidates before a hint narrowed them (M012), or `None` when
+    /// no hint narrowed `candidates`. A switch to a kind the narrowed list does
+    /// not have (Ctrl-U, Ctrl-I/Ctrl-K, Ctrl-L, ...) picks it from this list
+    /// instead, which then replaces `candidates`. `confirm` carries it over.
+    unnarrowed: Option<Vec<Candidate>>,
+}
+
+/// A candidate list built for one conversion (`SekkaContext::build_conversion`)
+struct BuiltConversion {
+    /// The candidates, narrowed by the hint when one applied
+    candidates: Vec<Candidate>,
+    /// The typed reading for registration and learning (D-168)
+    reading: String,
+    /// The candidates before narrowing, when a hint narrowed them (M012)
+    unnarrowed: Option<Vec<Candidate>>,
 }
 
 /// Japanese input context
@@ -337,10 +353,14 @@ pub struct SekkaContext {
     /// (D-230). Only the top-level context ever sets it - the inner contexts of
     /// word registration are created by `SekkaContext::new()` and keep `None`.
     guide_deadline: Option<Instant>,
+    /// The hint key in effect (M012), or `None` when hints are off. Read when the
+    /// candidates are built (Ctrl-J, the guide), so a change made while typing
+    /// applies from the next Ctrl-J.
+    hint_key: Option<char>,
 }
 
 /// D-169 — only okuri-nashi `CaseBased` / all-lowercase `HiraganaConvertible`
-/// input is accepted; `build_candidate_list` already leaves the reading
+/// input is accepted; `build_candidate_list_for` already leaves the reading
 /// empty for okuri-ari, `NumberOnly`, `NumberPrefixed` and `Symbol` input; a
 /// reading that still contains ASCII (romaji the converter could not turn
 /// into kana, e.g. `Kanj` -> 「かんj」) has the same headword shape as
@@ -455,7 +475,46 @@ impl SekkaContext {
             last_commit: None,
             registration: None,
             guide_deadline: None,
+            hint_key: None,
         }
+    }
+
+    /// Sets the hint key (M012), or turns hints off with `None`
+    ///
+    /// Also applies to every word-registration step in progress. Nothing else
+    /// changes: what is typed so far is judged with the new key at the next
+    /// Ctrl-J.
+    pub fn set_hint_key(&mut self, key: Option<char>) {
+        self.hint_key = key;
+        if let Some(session) = self.registration.as_mut() {
+            session.inner.set_hint_key(key);
+        }
+    }
+
+    /// The hint key in effect (M012)
+    pub fn hint_key(&self) -> Option<char> {
+        self.hint_key
+    }
+
+    /// Whether a press of `ch` is buffered as the hint key (M012)
+    ///
+    /// True only when `ch` is the hint key, the input state has no staged
+    /// candidate, and the romaji so far (a held `/` aside) is a body that can
+    /// take a hint (`hint::is_hint_body`) or already holds the hint key. The
+    /// frontend asks this only for keys that are not romaji characters (`+` and
+    /// the like); anywhere else such a key keeps its existing handling.
+    pub fn accepts_hint_key(&self, ch: char) -> bool {
+        if self.hint_key != Some(ch)
+            || self.state != ConversionState::Input
+            || self.last_commit.is_some()
+        {
+            return false;
+        }
+        let typed = self
+            .romaji_buffer
+            .strip_prefix('/')
+            .unwrap_or(&self.romaji_buffer);
+        typed.contains(ch) || hint::is_hint_body(typed)
     }
 
     /// Processes key input
@@ -785,6 +844,7 @@ impl SekkaContext {
 
         let mut inner = SekkaContext::new();
         inner.dictionaries = self.dictionaries.clone();
+        inner.hint_key = self.hint_key;
 
         self.registration = Some(Box::new(RegistrationSession {
             reading: last.reading.clone(),
@@ -1237,8 +1297,8 @@ impl SekkaContext {
         if typed.is_empty() {
             return None;
         }
-        let (candidates, _reading) = self.build_candidate_list_for(typed);
-        let first = candidates.first()?;
+        let built = self.build_conversion(typed);
+        let first = built.candidates.first()?;
         Some(format!("[{}]", first.display))
     }
 
@@ -1348,7 +1408,9 @@ impl SekkaContext {
             .as_ref()
             .map(|last| last.raw_romaji.clone())
             .unwrap_or_default();
-        let reading = taken.map(|last| last.reading).unwrap_or_default();
+        let (reading, unnarrowed) = taken
+            .map(|last| (last.reading, last.unnarrowed))
+            .unwrap_or_default();
 
         self.preedit = output.clone();
         self.last_commit = Some(LastCommit {
@@ -1357,6 +1419,7 @@ impl SekkaContext {
             index,
             raw_romaji,
             reading,
+            unnarrowed,
         });
         debug_assert!(
             self.last_commit.is_none() || self.romaji_buffer.is_empty(),
@@ -1416,8 +1479,24 @@ impl SekkaContext {
         if self.state != ConversionState::Selecting {
             return false;
         }
-        let Some(index) = self.candidates.iter().position(|c| kinds.contains(&c.kind)) else {
-            return false;
+        let index = match self.candidates.iter().position(|c| kinds.contains(&c.kind)) {
+            Some(index) => index,
+            None => {
+                // M012: a kind the hint narrowed away is picked from the body's
+                // candidates before narrowing, which become the list.
+                let Some(unnarrowed) = self
+                    .last_commit
+                    .as_ref()
+                    .and_then(|l| l.unnarrowed.as_ref())
+                else {
+                    return false;
+                };
+                let Some(index) = unnarrowed.iter().position(|c| kinds.contains(&c.kind)) else {
+                    return false;
+                };
+                self.candidates = unnarrowed.clone();
+                index
+            }
         };
         self.candidate_index = index as i32;
         self.update_preedit_from_candidate();
@@ -1473,7 +1552,18 @@ impl SekkaContext {
         let Some(last) = self.last_commit.as_mut() else {
             return false;
         };
-        if let Some(index) = last.candidates.iter().position(|c| kinds.contains(&c.kind)) {
+        let mut found = last.candidates.iter().position(|c| kinds.contains(&c.kind));
+        if found.is_none() {
+            // M012: a kind the hint narrowed away is picked from the body's
+            // candidates before narrowing, which become the staged list.
+            if let Some(unnarrowed) = last.unnarrowed.as_ref() {
+                found = unnarrowed.iter().position(|c| kinds.contains(&c.kind));
+                if found.is_some() {
+                    last.candidates = unnarrowed.clone();
+                }
+            }
+        }
+        if let Some(index) = found {
             last.index = index;
             last.text = last.candidates[index].display.clone();
             self.preedit = last.text.clone();
@@ -1520,7 +1610,7 @@ impl SekkaContext {
             return true;
         }
 
-        // D-221 (Phase 15): drop exactly one held `/` before `build_candidate_list`,
+        // D-221 (Phase 15): drop exactly one held `/` before building the candidates,
         // so the candidates, the reading used for registration and learning never
         // contain it. `analyze_input` reads the first character and byte offsets, so
         // this must come first.
@@ -1536,9 +1626,12 @@ impl SekkaContext {
         // alphabet candidates in upstream's order (D-07). The second element (D-168)
         // is kept only for the non-empty-candidates branch below; the empty-candidates
         // branch has nothing to register (there is no staged word), so it is dropped.
-        let (candidates, reading) = self.build_candidate_list();
-        self.candidates = candidates;
-        self.stage_built_candidates(held_slash, reading);
+        let built = self.build_conversion(&self.romaji_buffer);
+        self.candidates = built.candidates;
+        self.stage_built_candidates(held_slash, built.reading);
+        if let Some(last) = self.last_commit.as_mut() {
+            last.unnarrowed = built.unnarrowed;
+        }
 
         true
     }
@@ -1584,6 +1677,7 @@ impl SekkaContext {
                 index: 0,
                 raw_romaji,
                 reading,
+                unnarrowed: None,
             });
             debug_assert!(
                 self.last_commit.is_none() || self.romaji_buffer.is_empty(),
@@ -1617,6 +1711,69 @@ impl SekkaContext {
         true
     }
 
+    /// Builds the candidates for one conversion, narrowed by the hint when one
+    /// applies (M012, ddskk's skk-hint)
+    ///
+    /// Ctrl-J and the real-time guide both come here. With no hint key in
+    /// effect, no hint key in `romaji`, or a body (the romaji before the first
+    /// hint key) that cannot take a hint (`hint::is_hint_body`), the whole of
+    /// `romaji` goes to `build_candidate_list_for` unchanged. Otherwise the
+    /// body's candidates are built from the body alone (its kana is the
+    /// registration reading). The hint (everything after the first hint key, any
+    /// case) is looked up by exact headword in every dictionary, and only the
+    /// body's candidates that share at least one character with a hint
+    /// candidate stay, in their order. When some stay, the alphabet candidates
+    /// of the body's list kept for kind switches (`unnarrowed`) spell the whole
+    /// of `romaji`. When none stays (no shared character, no such headword, an
+    /// empty or half-typed hint) the result is exactly the body's own list,
+    /// alphabet candidates spelling the body included, as if only the body had
+    /// been typed.
+    fn build_conversion(&self, romaji: &str) -> BuiltConversion {
+        let split = self
+            .hint_key
+            .and_then(|key| hint::split_hint(romaji, key))
+            .filter(|(body, _)| hint::is_hint_body(body));
+        let Some((body, hint_romaji)) = split else {
+            let (candidates, reading) = self.build_candidate_list_for(romaji);
+            return BuiltConversion {
+                candidates,
+                reading,
+                unnarrowed: None,
+            };
+        };
+
+        let (body_candidates, reading) = self.build_candidate_list_for(body);
+        let mut spelled = body_candidates.clone();
+        for c in &mut spelled {
+            match c.kind {
+                CandidateKind::AlphabetZenkaku => *c = alphabet_zenkaku_candidate(romaji),
+                CandidateKind::AlphabetHankaku => *c = alphabet_hankaku_candidate(romaji),
+                _ => {}
+            }
+        }
+
+        let hint_kana = hint::hint_reading(hint_romaji);
+        let narrowed = if hint_kana.is_empty() {
+            Vec::new()
+        } else {
+            let chars = hint::hint_chars(&self.lookup_dictionary_exact(&hint_kana));
+            hint::narrow(&spelled, &chars)
+        };
+        if narrowed.is_empty() {
+            BuiltConversion {
+                candidates: body_candidates,
+                reading,
+                unnarrowed: None,
+            }
+        } else {
+            BuiltConversion {
+                candidates: narrowed,
+                reading,
+                unnarrowed: Some(spelled),
+            }
+        }
+    }
+
     /// Branches on the input shape (D-22) and builds the candidate list
     ///
     /// The path is chosen from the result of `classify_input_shape`. `CaseBased` (contains
@@ -1634,14 +1791,10 @@ impl SekkaContext {
     /// (`NumberOnly` / `NumberPrefixed` / `Symbol`), it is empty - none of
     /// those shapes have a plain kana reading a user dictionary entry could be
     /// filed under, so registration on them is refused (D-169, a later plan).
-    fn build_candidate_list(&self) -> (Vec<Candidate>, String) {
-        self.build_candidate_list_for(&self.romaji_buffer)
-    }
-
-    /// `build_candidate_list` for an explicit romaji string
     ///
-    /// The real-time guide builds the same list as Ctrl-J for the romaji typed so far
-    /// without touching the buffer (D-232).
+    /// The romaji is an explicit argument so that the real-time guide builds the
+    /// same list as Ctrl-J for the romaji typed so far without touching the buffer
+    /// (D-232), and so that a hint body (M012) is built on its own.
     fn build_candidate_list_for(&self, romaji: &str) -> (Vec<Candidate>, String) {
         // M005: a buffer containing the prefix/suffix marker is looked up as one
         // whole reading before any shape classification (it would otherwise fall
