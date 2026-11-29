@@ -23,7 +23,9 @@ use crate::context::{ConversionState, RegistrationCursorMove, SekkaContext};
 use crate::dictionary::immutable_dict::ImmutableFileDict;
 use crate::dictionary::user_dict::UserDict;
 use crate::dictionary::{DictError, Dictionary};
-use crate::key_options::{is_valid_hint_keysym, KeyState, PressAction, ReleaseAction};
+use crate::key_options::{
+    is_valid_hint_keysym, is_valid_selection_keys, KeyState, PressAction, ReleaseAction,
+};
 
 /// Helper that recognizes a Ctrl + letter key
 ///
@@ -131,7 +133,24 @@ fn is_printable_ascii(keysym: u32) -> bool {
 /// selected candidate and is appended to it (D-158), and `q` confirms it and
 /// starts new romaji input. The next candidate stays on Ctrl-J/Ctrl-N and cancel
 /// on Esc/Ctrl-G. This differs from upstream Sekka on purpose.
-fn handle_selecting_key(ctx: &mut SekkaContext, keysym: u32, modifiers: u32) -> bool {
+///
+/// M013 (ddskk's candidate window): Ctrl-J/Ctrl-N move to the head of the next
+/// page and Ctrl-P to the head of the previous page (`next_page`/`prev_page`),
+/// instead of one candidate at a time. Enter/KP_Enter/Ctrl-M commit the
+/// selected candidate and set `forward_key`, the same output as Enter in the
+/// commit display state (the application gets the newline), instead of only
+/// moving it into the commit display state. An unmodified selection key (a
+/// lowercase letter or digit of `SekkaContext::selection_keys`) commits the
+/// candidate at its position on the shown page and is not forwarded; a key
+/// with no candidate at its position is consumed and does nothing
+/// (`select_by_label`). Uppercase letters and keys that are not selection keys
+/// keep the "other key" path.
+fn handle_selecting_key(
+    ctx: &mut SekkaContext,
+    forward_key: &mut bool,
+    keysym: u32,
+    modifiers: u32,
+) -> bool {
     let ctrl = (modifiers & MOD_CTRL) != 0;
     let other = (modifiers & (MOD_ALT | MOD_SUPER)) != 0;
     if other {
@@ -154,15 +173,16 @@ fn handle_selecting_key(ctx: &mut SekkaContext, keysym: u32, modifiers: u32) -> 
 
     if ctrl {
         if ctrl_letter(keysym, b'j') || ctrl_letter(keysym, b'n') {
-            ctx.next_candidate();
+            ctx.next_page();
             return true;
         }
         if ctrl_letter(keysym, b'p') {
-            ctx.prev_candidate();
+            ctx.prev_page();
             return true;
         }
         if ctrl_letter(keysym, b'm') {
-            ctx.confirm();
+            ctx.finalize_staged();
+            *forward_key = true;
             return true;
         }
         if ctrl_letter(keysym, b'g') {
@@ -199,7 +219,10 @@ fn handle_selecting_key(ctx: &mut SekkaContext, keysym: u32, modifiers: u32) -> 
     }
 
     if keysym == 0xFF0D || keysym == 0xFF8D {
-        ctx.confirm();
+        // M013: commit the selected candidate and forward the key, like Enter
+        // in the commit display state.
+        ctx.finalize_staged();
+        *forward_key = true;
         return true;
     }
     if keysym == 0xFF1B {
@@ -207,7 +230,23 @@ fn handle_selecting_key(ctx: &mut SekkaContext, keysym: u32, modifiers: u32) -> 
         return true;
     }
 
+    // M013: a selection key picks a candidate on the shown page. The keysym of
+    // a lowercase letter or a digit is its ASCII code point.
+    if is_selection_keysym(ctx.selection_keys(), keysym) {
+        let consumed = ctx.select_by_label(keysym as u8 as char);
+        debug_assert!(
+            consumed,
+            "a selection key is always consumed while Selecting"
+        );
+        return true;
+    }
+
     false
+}
+
+/// Whether `keysym` is one of the selection keys `keys` (M013)
+fn is_selection_keysym(keys: &[char], keysym: u32) -> bool {
+    keysym < 0x80 && keys.contains(&(keysym as u8 as char))
 }
 
 /// Mirrors the key table `handle_selecting_key` consumes (D-177)
@@ -217,8 +256,10 @@ fn handle_selecting_key(ctx: &mut SekkaContext, keysym: u32, modifiers: u32) -> 
 /// `would_forward_outside_registration` can ask "is this one of the keys the
 /// candidate window itself handles" without calling into the context. Kept
 /// in step with `handle_selecting_key` by the exhaustive agreement test
-/// `selecting_table_predicate_agrees_with_handle_selecting_key`.
-fn is_selecting_table_key(keysym: u32, modifiers: u32) -> bool {
+/// `selecting_table_predicate_agrees_with_handle_selecting_key`. `selection_keys`
+/// are the active step's selection keys (M013), which the table also consumes
+/// without modifiers.
+fn is_selecting_table_key(selection_keys: &[char], keysym: u32, modifiers: u32) -> bool {
     let ctrl = (modifiers & MOD_CTRL) != 0;
     let other = (modifiers & (MOD_ALT | MOD_SUPER)) != 0;
     if other {
@@ -239,6 +280,7 @@ fn is_selecting_table_key(keysym: u32, modifiers: u32) -> bool {
             || ctrl_letter(keysym, b'r');
     }
     matches!(keysym, 0xFF08 | 0xFF0D | 0xFF8D | 0xFF1B)
+        || is_selection_keysym(selection_keys, keysym)
 }
 
 /// Key dispatch during input (the Input state) (D-03/D-12/D-13; D-160 replaces
@@ -467,7 +509,7 @@ fn route_key(
     affix_marker: bool,
 ) -> c_int {
     if ctx.state() == ConversionState::Selecting {
-        if handle_selecting_key(ctx, keysym, modifiers) {
+        if handle_selecting_key(ctx, forward_key, keysym, modifiers) {
             return 1;
         }
         // Other key (D-09): confirm with the selected candidate, then
@@ -522,7 +564,9 @@ fn would_forward_outside_registration(active: &SekkaContext, keysym: u32, modifi
     if other {
         return true;
     }
-    if active.state() == ConversionState::Selecting && is_selecting_table_key(keysym, modifiers) {
+    if active.state() == ConversionState::Selecting
+        && is_selecting_table_key(active.selection_keys(), keysym, modifiers)
+    {
         return false;
     }
     if ctrl {
@@ -603,10 +647,11 @@ fn registration_cursor_key(keysym: u32) -> Option<Option<RegistrationCursorMove>
 ///    `commit_with_trailing_char` does outside registration.
 ///
 /// In branches 3 and 6, `route_key`'s own forward-key output parameter is
-/// always discarded after asserting it stayed `false`: nothing typed while
-/// registering is ever forwarded to the application (REG-02), and branch 5
-/// already stops every key that would have set it before `route_key` is ever
-/// called, so it can never actually become `true` here. Branch 4 discards it
+/// always discarded: nothing typed while registering is ever forwarded to the
+/// application (REG-02). Branch 5 already stops every key that would have set
+/// it before `route_key` is ever called, except Ctrl-M in the innermost step's
+/// candidate window (M013), which commits the selected candidate into the word
+/// at the cursor; branches 3 and 6 assert it stayed `false` otherwise. Branch 4 discards it
 /// too, without that assertion: a cursor key is one `route_key` would
 /// forward after committing, which is exactly the commit branch 4 wants.
 fn handle_registration_key(ctx: &mut SekkaContext, keysym: u32, modifiers: u32) {
@@ -694,6 +739,8 @@ fn handle_registration_key(ctx: &mut SekkaContext, keysym: u32, modifiers: u32) 
 
     // 6. Everything else -> the inner step; a printable-ASCII miss is
     // inserted into the word at the cursor instead (D-177/D-158).
+    let ctrl_m_selecting =
+        ctrl && ctrl_letter(keysym, b'm') && ctx.active().state() == ConversionState::Selecting;
     let mut discarded_forward = false;
     let consumed = route_key(
         ctx.active_mut(),
@@ -702,7 +749,7 @@ fn handle_registration_key(ctx: &mut SekkaContext, keysym: u32, modifiers: u32) 
         modifiers,
         false,
     );
-    debug_assert!(!discarded_forward);
+    debug_assert!(!discarded_forward || ctrl_m_selecting);
     if consumed == 0 && !ctrl && !other && is_printable_ascii(keysym) {
         ctx.push_registration_draft(keysym as u8 as char);
     }
@@ -917,6 +964,58 @@ pub unsafe extern "C" fn sekka_context_set_hint_key(
         } else {
             0
         }
+    }))
+    .unwrap_or(0)
+}
+
+/// Sets the keys that pick a candidate in the candidate window (M013, ddskk's
+/// `skk-henkan-show-candidates-keys`)
+///
+/// While the candidate window is open, an unmodified press of one of these keys
+/// commits the candidate at that key's position on the shown page (not
+/// forwarded); a position with no candidate consumes the key and does nothing.
+/// The order of the characters is the order of the labels, and their number is
+/// the page size: the trigger, Ctrl-J and Ctrl-N move to the head of the next
+/// page and Ctrl-P to the head of the previous page, so the frontend shows the
+/// page starting at `(index / len) * len`, where `index` is
+/// `sekka_context_get_candidate_index` and `len` the number of keys.
+///
+/// # Arguments
+/// * `ctx` - pointer to the input context
+/// * `keys` - NUL-terminated ASCII string of 1 to 10 characters, each a
+///   lowercase letter (`a`-`z`) or a digit (`0`-`9`), with no repeats
+///
+/// A new context starts as if called with `"asdfjkl"`. Nothing else changes: the
+/// romaji typed so far, the candidates and the selected index stay. Also applies
+/// to every word-registration step in progress.
+///
+/// # Returns
+/// 1 when the keys were applied. 0 for a NULL `ctx` or `keys`, a value that is
+/// not accepted, or on panic; the previous keys then stay in effect.
+///
+/// # Safety
+/// `ctx` must be NULL or an unfreed pointer returned by `sekka_context_new`.
+/// `keys` must be NULL or point to a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_context_set_selection_keys(
+    ctx: *mut SekkaContextFfi,
+    keys: *const c_char,
+) -> c_int {
+    if ctx.is_null() || keys.is_null() {
+        return 0;
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = unsafe { &mut *ctx };
+        let bytes = unsafe { CStr::from_ptr(keys) }.to_bytes();
+        if !is_valid_selection_keys(bytes) {
+            return 0;
+        }
+        // Accepted keys are ASCII, so this never fails.
+        let Ok(keys) = std::str::from_utf8(bytes) else {
+            return 0;
+        };
+        ctx.ctx.set_selection_keys(keys);
+        1
     }))
     .unwrap_or(0)
 }
@@ -1674,7 +1773,7 @@ pub unsafe extern "C" fn sekka_context_select_candidate(ctx: *mut SekkaContextFf
 /// innermost step: `finalize_staged()` runs on `active_mut()` instead of the
 /// outer context, so a click on an inner candidate (`SekkaCandidateList`'s
 /// `selectAt`, C++ side unmodified) goes into the word being assembled - the
-/// same "decide only" treatment as Ctrl-M (D-173) - and never reaches the
+/// same as Ctrl-M in that candidate window (M013) - and never reaches the
 /// application. `absorb_registration_output()` then pulls whatever that step
 /// just committed up into its parent's `draft`, exactly like every other
 /// registration-mode key event. Outside registration `absorb_registration_output`
@@ -2719,7 +2818,7 @@ mod tests {
             // (b) Candidate window: Super+Alt+d confirms the selected カ and forwards.
             let ctx = sekka_context_new();
             reselection_is_entered_for_ka_without_a_dictionary(ctx);
-            sekka_context_process_key_event(ctx, b'j' as u32, 0x4, 0);
+            sekka_context_select_candidate(ctx, 1);
             let consumed =
                 sekka_context_process_key_event(ctx, b'd' as u32, MOD_SUPER | MOD_ALT, 0);
             assert_eq!(consumed, 1);
@@ -2734,7 +2833,7 @@ mod tests {
             // (c) Candidate window: Alt+Enter confirms the selected カ and forwards.
             let ctx = sekka_context_new();
             reselection_is_entered_for_ka_without_a_dictionary(ctx);
-            sekka_context_process_key_event(ctx, b'j' as u32, 0x4, 0);
+            sekka_context_select_candidate(ctx, 1);
             let consumed = sekka_context_process_key_event(ctx, 0xFF0D, MOD_ALT, 0);
             assert_eq!(consumed, 1);
             let output = sekka_context_poll_output(ctx);
@@ -3197,36 +3296,30 @@ mod tests {
             assert_eq!(preedit_str.to_str().unwrap(), "か");
             sekka_free_string(preedit);
 
-            // Move to the next candidate (Ctrl-J with the uppercase keysym; fcitx5 normalizes Ctrl + letter to uppercase).
+            // Ctrl-J (the uppercase keysym; fcitx5 normalizes Ctrl + letter to uppercase)
+            // moves to the head of the next page (M013). The four candidates fit on one
+            // page, so that is the head of the same page.
             let consumed = sekka_context_process_key_event(ctx, b'J' as u32, 0x4, 0);
             assert_eq!(consumed, 1);
-            assert_eq!(sekka_context_get_candidate_index(ctx), 1);
+            assert_eq!(sekka_context_get_candidate_index(ctx), 0);
+            assert_eq!(preedit_string(ctx), "か");
 
-            let preedit = sekka_context_get_preedit(ctx);
-            assert!(!preedit.is_null());
-            let preedit_str = CStr::from_ptr(preedit);
-            assert_eq!(preedit_str.to_str().unwrap(), "カ");
-            sekka_free_string(preedit);
-
-            // Enter only returns to the commit display state and does not commit yet (revised D-08).
+            // Select カ (a click), then Enter commits it and forwards Enter (M013).
+            sekka_context_select_candidate(ctx, 1);
+            assert_eq!(preedit_string(ctx), "カ");
             let consumed = sekka_context_process_key_event(ctx, 0xFF0D, 0, 0);
             assert_eq!(consumed, 1);
             assert_eq!(sekka_context_get_candidate_count(ctx), 0);
-
-            let output = sekka_context_poll_output(ctx);
-            assert!(output.is_null());
-            let preedit = sekka_context_get_preedit(ctx);
-            assert!(!preedit.is_null());
-            assert_eq!(CStr::from_ptr(preedit).to_str().unwrap(), "カ");
-            sekka_free_string(preedit);
-
-            // Only the next key (anything but Ctrl-J) commits it (D-12).
-            let consumed = sekka_context_process_key_event(ctx, b's' as u32, 0, 0);
-            assert_eq!(consumed, 1);
             let output = sekka_context_poll_output(ctx);
             assert!(!output.is_null());
             assert_eq!(CStr::from_ptr(output).to_str().unwrap(), "カ");
             sekka_free_string(output);
+            assert_eq!(sekka_context_take_forward_key(ctx), 1);
+
+            // The next key starts new input; nothing is left to commit.
+            let consumed = sekka_context_process_key_event(ctx, b's' as u32, 0, 0);
+            assert_eq!(consumed, 1);
+            assert!(sekka_context_poll_output(ctx).is_null());
             let preedit = sekka_context_get_preedit(ctx);
             assert!(!preedit.is_null());
             assert_eq!(CStr::from_ptr(preedit).to_str().unwrap(), "s");
@@ -3366,12 +3459,20 @@ mod tests {
                 (b'J' as u32, 0x4u32),
             ] {
                 let ctx = sekka_context_new();
+                // M013: two candidates per page, so the four candidates make two pages.
+                assert_eq!(sekka_context_set_selection_keys(ctx, c"as".as_ptr()), 1);
                 reselection_is_entered_for_ka_without_a_dictionary(ctx);
                 assert_eq!(sekka_context_get_candidate_index(ctx), 0);
 
+                // The head of the next page, then past the last page the first page.
                 let consumed = sekka_context_process_key_event(ctx, keysym, modifiers, 0);
                 assert_eq!(consumed, 1);
-                assert_eq!(sekka_context_get_candidate_index(ctx), 1);
+                assert_eq!(sekka_context_get_candidate_index(ctx), 2);
+                let consumed = sekka_context_process_key_event(ctx, keysym, modifiers, 0);
+                assert_eq!(consumed, 1);
+                assert_eq!(sekka_context_get_candidate_index(ctx), 0);
+                assert_eq!(take_output(ctx), None);
+                assert_eq!(sekka_context_take_forward_key(ctx), 0);
 
                 sekka_context_free(ctx);
             }
@@ -3383,12 +3484,20 @@ mod tests {
         unsafe {
             for (keysym, modifiers) in [(b'p' as u32, 0x4u32), (b'P' as u32, 0x4u32)] {
                 let ctx = sekka_context_new();
+                // M013: two candidates per page, so the four candidates make two pages.
+                assert_eq!(sekka_context_set_selection_keys(ctx, c"as".as_ptr()), 1);
                 reselection_is_entered_for_ka_without_a_dictionary(ctx);
-                let count = sekka_context_get_candidate_count(ctx);
+                assert_eq!(sekka_context_get_candidate_count(ctx), 4);
 
+                // Before the first page the head of the last page, then the page before it.
                 let consumed = sekka_context_process_key_event(ctx, keysym, modifiers, 0);
                 assert_eq!(consumed, 1);
-                assert_eq!(sekka_context_get_candidate_index(ctx), count - 1);
+                assert_eq!(sekka_context_get_candidate_index(ctx), 2);
+                let consumed = sekka_context_process_key_event(ctx, keysym, modifiers, 0);
+                assert_eq!(consumed, 1);
+                assert_eq!(sekka_context_get_candidate_index(ctx), 0);
+                assert_eq!(take_output(ctx), None);
+                assert_eq!(sekka_context_take_forward_key(ctx), 0);
 
                 sekka_context_free(ctx);
             }
@@ -3406,21 +3515,19 @@ mod tests {
             ] {
                 let ctx = sekka_context_new();
                 reselection_is_entered_for_ka_without_a_dictionary(ctx);
-                // Advance to the next candidate and then confirm (か -> カ).
-                sekka_context_process_key_event(ctx, b'j' as u32, 0x4, 0);
+                // Select the next candidate (a click) and then confirm (か -> カ).
+                sekka_context_select_candidate(ctx, 1);
 
                 let consumed = sekka_context_process_key_event(ctx, keysym, modifiers, 0);
                 assert_eq!(consumed, 1);
 
-                // It only returns to the commit display state and does not commit yet (revised D-08).
-                let output = sekka_context_poll_output(ctx);
-                assert!(output.is_null());
-                let preedit = sekka_context_get_preedit(ctx);
-                assert!(!preedit.is_null());
-                assert_eq!(CStr::from_ptr(preedit).to_str().unwrap(), "カ");
-                sekka_free_string(preedit);
+                // M013: it commits カ and forwards the key, like Enter in the commit
+                // display state (the application gets the newline).
+                assert_eq!(take_output(ctx), Some("カ".to_string()));
+                assert_eq!(take_output(ctx), None);
+                assert_eq!(preedit_string(ctx), "");
 
-                assert_eq!(sekka_context_take_forward_key(ctx), 0);
+                assert_eq!(sekka_context_take_forward_key(ctx), 1);
                 assert_eq!(sekka_context_get_candidate_count(ctx), 0);
 
                 sekka_context_free(ctx);
@@ -3488,14 +3595,15 @@ mod tests {
 
     #[test]
     fn other_character_keys_in_selection_mode_commit_and_continue_input() {
-        // D-21: confirms that '1' (a digit), like 'k' (a letter), takes the same path
-        // (confirm, then re-dispatch the same key to dispatch_input).
+        // D-21: confirms that '1' (a digit), like 'g' (a letter), takes the same path
+        // (confirm, then re-dispatch the same key to dispatch_input). M013: neither is
+        // one of the default selection keys (`asdfjkl`), so both stay "other keys".
         unsafe {
-            for (keysym, expected_preedit) in [(b'k' as u32, "k"), (b'1' as u32, "1")] {
+            for (keysym, expected_preedit) in [(b'g' as u32, "g"), (b'1' as u32, "1")] {
                 let ctx = sekka_context_new();
                 reselection_is_entered_for_ka_without_a_dictionary(ctx);
-                // Advance to the next candidate and then press a character key (カ is committed and new input begins).
-                sekka_context_process_key_event(ctx, b'j' as u32, 0x4, 0);
+                // Select the next candidate (a click; Ctrl-J moves by page since M013), then press a character key (カ is committed and new input begins).
+                sekka_context_select_candidate(ctx, 1);
 
                 let consumed = sekka_context_process_key_event(ctx, keysym, 0, 0);
                 assert_eq!(consumed, 1, "keysym={:#x}", keysym);
@@ -3535,8 +3643,8 @@ mod tests {
             for keysym in [0xFF53u32, 0xFF09] {
                 let ctx = sekka_context_new();
                 reselection_is_entered_for_ka_without_a_dictionary(ctx);
-                // Advance to the next candidate and then press a non-character key (カ is committed and the key forwarded).
-                sekka_context_process_key_event(ctx, b'j' as u32, 0x4, 0);
+                // Select the next candidate (a click; Ctrl-J moves by page since M013), then press a non-character key (カ is committed and the key forwarded).
+                sekka_context_select_candidate(ctx, 1);
 
                 let consumed = sekka_context_process_key_event(ctx, keysym, 0, 0);
                 assert_eq!(consumed, 1);
@@ -3590,8 +3698,8 @@ mod tests {
         unsafe {
             let ctx = sekka_context_new();
             reselection_is_entered_for_ka_without_a_dictionary(ctx);
-            // Advance to the next candidate (カ) first.
-            sekka_context_process_key_event(ctx, b'j' as u32, 0x4, 0);
+            // Select the next candidate (カ) first (a click; Ctrl-J moves by page since M013).
+            sekka_context_select_candidate(ctx, 1);
 
             let consumed = sekka_context_process_key_event(ctx, 0x28, 0, 0);
             assert_eq!(consumed, 1);
@@ -3629,8 +3737,8 @@ mod tests {
             unsafe {
                 let ctx = sekka_context_new();
                 reselection_is_entered_for_ka_without_a_dictionary(ctx);
-                // Advance to the next candidate (カ) first.
-                sekka_context_process_key_event(ctx, b'j' as u32, 0x4, 0);
+                // Select the next candidate (カ) first (a click; Ctrl-J moves by page since M013).
+                sekka_context_select_candidate(ctx, 1);
 
                 let consumed = sekka_context_process_key_event(ctx, keysym, MOD_ALT, 0);
                 assert_eq!(consumed, 1, "keysym={:#x}", keysym);
@@ -4123,11 +4231,10 @@ mod tests {
         unsafe {
             let ctx = make_commit_display_state();
 
-            // Enter reselection and move to the next candidate (without a dictionary, Ka gives か(0), カ(1), Ｋａ(2), Ka(3)).
+            // Enter reselection and select the next candidate with a click (without a dictionary, Ka gives か(0), カ(1), Ｋａ(2), Ka(3)).
             let entered = sekka_context_trigger(ctx);
             assert_eq!(entered, 1);
-            let next = sekka_context_process_key_event(ctx, b'j' as u32, 0x4, 0);
-            assert_eq!(next, 1);
+            sekka_context_select_candidate(ctx, 1);
             assert_eq!(sekka_context_get_candidate_index(ctx), 1);
 
             sekka_context_confirm_candidate(ctx);
@@ -4590,11 +4697,15 @@ mod tests {
     /// itself never reads any build-output path, so it runs in an environment without
     /// build outputs.
     ///
-    /// Because of the upstream behaviour where Enter during candidate selection only
-    /// commits and sends no newline (`emacs/sekka.el:137`), the before- and after-learning
-    /// sequences need Enter twice (the first only commits, the second flushes and forwards
-    /// the newline). The current sequence never enters reselection, so a single Enter both
-    /// commits 「.」 raw and forwards the newline.
+    /// M013 changed the before- and after-learning sequences: the candidate window
+    /// moves by page and picks a candidate with its selection key, and Enter in it
+    /// commits and forwards the newline at once. Before learning, `d` (the third
+    /// selection key) commits 「。」 and the following Enter, with nothing left to
+    /// commit, reaches the application as it is; after learning a single Enter commits
+    /// 「。」 and forwards the newline. (Until M013 both sequences needed Ctrl-J for each
+    /// candidate step and Enter twice, after upstream `emacs/sekka.el:137`.) The current
+    /// sequence never enters reselection, so a single Enter both commits 「.」 raw and
+    /// forwards the newline.
     #[test]
     fn measures_how_learning_changes_the_keystroke_count() {
         // Real data from the built master dictionary (share/sekka/master-dict.db)
@@ -4634,7 +4745,6 @@ mod tests {
         };
 
         const ENTER: u32 = 0xFF0D;
-        const CTRL_J: u32 = b'j' as u32;
 
         unsafe {
             // === Current: no kuten conversion, so 「漢字.」 with a half-width dot plus a newline ===
@@ -4715,54 +4825,30 @@ mod tests {
                 "right after reselection starts the first candidate 「．」 (index=0) should be selected"
             );
 
-            let consumed = press_and_count(ctx, CTRL_J, MOD_CTRL, &mut count_mae);
+            let consumed = press_and_count(ctx, b'd' as u32, 0, &mut count_mae);
             assert_eq!(
                 consumed, 1,
-                "the first next_candidate moves to 「・」 (index=1)"
+                "the third selection key `d` should commit 「。」 (index=2, M013)"
             );
-            let consumed = press_and_count(ctx, CTRL_J, MOD_CTRL, &mut count_mae);
-            assert_eq!(
-                consumed, 1,
-                "the second next_candidate moves to 「。」 (index=2)"
-            );
-            assert_eq!(
-                sekka_context_get_candidate_index(ctx),
-                2,
-                "「。」 should be the third entry (index=2) of the measured candidate list"
-            );
-
-            let consumed = press_and_count(ctx, ENTER, 0, &mut count_mae);
-            assert_eq!(
-                consumed, 1,
-                "the first Enter only commits (emacs/sekka.el:137; no newline is sent)"
-            );
-            assert!(
-                take_output(ctx).is_none(),
-                "nothing should be flushed right after the first Enter (revised D-08)"
-            );
-            assert_eq!(
-                sekka_context_take_forward_key(ctx),
-                0,
-                "the first Enter should not forward a newline"
-            );
-
-            let consumed = press_and_count(ctx, ENTER, 0, &mut count_mae);
-            assert_eq!(
-                consumed, 1,
-                "the second Enter should flush 「。」 and forward a newline to the application"
-            );
-            let dot_output = take_output(ctx).expect("「。」 should be flushed");
+            let dot_output = take_output(ctx).expect("「。」 should be committed");
             assert_eq!(dot_output, "。");
             assert_eq!(
                 sekka_context_take_forward_key(ctx),
-                1,
-                "the second Enter should forward a newline to the application"
+                0,
+                "a selection key should not be forwarded"
             );
 
+            let consumed = press_and_count(ctx, ENTER, 0, &mut count_mae);
             assert_eq!(
-                count_mae, 13,
+                consumed, 0,
+                "with nothing left to commit, Enter should reach the application as it is"
+            );
+            assert!(take_output(ctx).is_none());
+
+            assert_eq!(
+                count_mae, 11,
                 "before learning: 「Kanji」 (5) + Ctrl-J(1) + .(1) + Ctrl-J(1) + Ctrl-J(1) \
-                 + Ctrl-J x2 (2) + Enter x2 (2) = 13 keystrokes"
+                 + d(1) + Enter(1) = 11 keystrokes"
             );
 
             // --- After learning: another round on the same context (「。」 has been learned) ---
@@ -4811,35 +4897,20 @@ mod tests {
             let consumed = press_and_count(ctx, ENTER, 0, &mut count_ato);
             assert_eq!(
                 consumed, 1,
-                "the first Enter only commits (emacs/sekka.el:137; no newline is sent)"
+                "Enter should commit 「。」 and forward a newline to the application (M013)"
             );
-            assert!(
-                take_output(ctx).is_none(),
-                "nothing should be flushed right after the first Enter (revised D-08)"
-            );
-            assert_eq!(
-                sekka_context_take_forward_key(ctx),
-                0,
-                "the first Enter should not forward a newline"
-            );
-
-            let consumed = press_and_count(ctx, ENTER, 0, &mut count_ato);
-            assert_eq!(
-                consumed, 1,
-                "the second Enter should flush 「。」 and forward a newline to the application"
-            );
-            let dot_output = take_output(ctx).expect("「。」 should be flushed");
+            let dot_output = take_output(ctx).expect("「。」 should be committed");
             assert_eq!(dot_output, "。");
             assert_eq!(
                 sekka_context_take_forward_key(ctx),
                 1,
-                "the second Enter should forward a newline to the application"
+                "Enter should forward a newline to the application"
             );
 
             assert_eq!(
-                count_ato, 11,
-                "after learning: 「Kanji」 (5) + Ctrl-J(1) + .(1) + Ctrl-J(1) + Ctrl-J(1) + Enter x2 (2) \
-                 = 11 keystrokes (「。」 is already first, so the two Ctrl-J presses for next_candidate are unnecessary)"
+                count_ato, 10,
+                "after learning: 「Kanji」 (5) + Ctrl-J(1) + .(1) + Ctrl-J(1) + Ctrl-J(1) + Enter(1) \
+                 = 10 keystrokes (「。」 is already first, so no selection key is needed)"
             );
 
             sekka_free_dictionary(handles.master_dict);
@@ -4964,9 +5035,11 @@ mod tests {
     }
 
     #[test]
-    fn trigger_advances_to_the_next_candidate_during_reselection() {
+    fn trigger_advances_to_the_next_page_during_reselection() {
         unsafe {
             let ctx = make_commit_display_state();
+            // M013: one candidate per page, so the next page is the next candidate.
+            assert_eq!(sekka_context_set_selection_keys(ctx, c"a".as_ptr()), 1);
 
             assert_eq!(sekka_context_trigger(ctx), 1, "reselection should start");
             assert_eq!(sekka_context_get_candidate_index(ctx), 0);
@@ -4976,7 +5049,7 @@ mod tests {
             assert_eq!(
                 sekka_context_get_candidate_index(ctx),
                 1,
-                "triggering again during reselection should advance to the next candidate (D-109)"
+                "triggering again during reselection should advance to the next page (D-109, M013)"
             );
 
             sekka_context_free(ctx);
@@ -5147,8 +5220,8 @@ mod tests {
         unsafe {
             let ctx = sekka_context_new();
             reselection_is_entered_for_ka_without_a_dictionary(ctx);
-            // Advance to the second candidate (カ) before pressing Ctrl-R.
-            sekka_context_trigger(ctx);
+            // Select the second candidate (カ, a click) before pressing Ctrl-R.
+            sekka_context_select_candidate(ctx, 1);
             assert_eq!(preedit_string(ctx), "カ");
             assert_eq!(sekka_context_get_candidate_index(ctx), 1);
 
@@ -5394,8 +5467,8 @@ mod tests {
     }
 
     /// D-172: Enter from inside the inner candidate window registers
-    /// whichever candidate was selected there (キ, reached with one more
-    /// Ctrl-J than the first candidate き).
+    /// whichever candidate was selected there (キ, the candidate after the
+    /// first candidate き).
     #[test]
     fn enter_in_the_inner_window_registers_the_selected_candidate() {
         unsafe {
@@ -5406,7 +5479,7 @@ mod tests {
             sekka_context_process_key_event(ctx, b'i' as u32, 0, 0);
             sekka_context_trigger(ctx); // stage き
             sekka_context_trigger(ctx); // enter the inner candidate window
-            sekka_context_trigger(ctx); // advance to キ
+            sekka_context_select_candidate(ctx, 1); // select キ (a click)
             assert_eq!(preedit_string(ctx), "キ");
 
             let finished = sekka_context_process_key_event(ctx, 0xFF0D, 0, 0);
@@ -5793,7 +5866,7 @@ mod tests {
                 sekka_context_process_key_event(ctx, b'a' as u32, 0, 0);
                 sekka_context_trigger(ctx);
                 sekka_context_trigger(ctx);
-                sekka_context_process_key_event(ctx, b'n' as u32, MOD_CTRL, 0);
+                sekka_context_select_candidate(ctx, 1);
                 assert_eq!((&*ctx).ctx.active().state(), ConversionState::Selecting);
                 assert_eq!(preedit_string(ctx), "+カ+");
                 let (word, pos) = match label {
@@ -5868,7 +5941,7 @@ mod tests {
         ctx.active_mut().process_key('\0', true);
         assert_eq!(ctx.active().state(), ConversionState::Selecting);
         assert_eq!(ctx.active().get_preedit(), "石");
-        handle_registration_key(&mut ctx, b'n' as u32, MOD_CTRL);
+        ctx.active_mut().next_candidate();
         assert_eq!(ctx.active().get_preedit(), "席");
 
         handle_registration_key(&mut ctx, 0xFF51, 0);
@@ -6045,13 +6118,14 @@ mod tests {
         }
     }
 
-    /// D-173: Ctrl-M inside the innermost step's candidate window only
-    /// confirms the selected candidate exactly like D-09's own table (no
-    /// special case for registration) - it does not register or commit
-    /// anything by itself; a later Enter still registers whatever is now
-    /// shown.
+    /// M013 (was D-173): Ctrl-M inside the innermost step's candidate window
+    /// commits the selected candidate exactly like D-09's own table, into the
+    /// word being assembled (the forward request is discarded while
+    /// registering) - it does not register anything by itself, and the
+    /// committed candidate can no longer be reselected (E5); a later Enter
+    /// still registers the word.
     #[test]
-    fn ctrl_m_in_the_inner_window_only_confirms() {
+    fn ctrl_m_in_the_inner_window_commits_into_the_word() {
         unsafe {
             let ctx = make_commit_display_state();
             sekka_context_process_key_event(ctx, b'r' as u32, 0x4, 0);
@@ -6060,7 +6134,7 @@ mod tests {
             sekka_context_process_key_event(ctx, b'i' as u32, 0, 0);
             sekka_context_trigger(ctx); // stage き
             sekka_context_trigger(ctx); // enter the inner candidate window
-            sekka_context_trigger(ctx); // advance to キ
+            sekka_context_select_candidate(ctx, 1); // select キ (a click)
             assert_eq!(preedit_string(ctx), "キ");
 
             let consumed = sekka_context_process_key_event(ctx, b'm' as u32, 0x4, 0);
@@ -6069,6 +6143,11 @@ mod tests {
             assert_eq!(sekka_context_get_candidate_count(ctx), 0);
             assert_eq!(preedit_string(ctx), "キ");
             assert!(sekka_context_poll_output(ctx).is_null());
+            assert_eq!(sekka_context_take_forward_key(ctx), 0);
+            // Committed into the word: the trigger no longer reopens the window.
+            sekka_context_trigger(ctx);
+            assert_eq!(sekka_context_get_candidate_count(ctx), 0);
+            assert_eq!(preedit_string(ctx), "キ");
 
             let finished = sekka_context_process_key_event(ctx, 0xFF0D, 0, 0);
             assert_eq!(finished, 1);
@@ -6110,8 +6189,9 @@ mod tests {
                 c.process_key('\0', true);
                 assert_eq!(c.state(), ConversionState::Selecting);
 
-                let expected = handle_selecting_key(&mut c, keysym, modifiers);
-                let actual = is_selecting_table_key(keysym, modifiers);
+                let mut forward = false;
+                let expected = handle_selecting_key(&mut c, &mut forward, keysym, modifiers);
+                let actual = is_selecting_table_key(c.selection_keys(), keysym, modifiers);
                 assert_eq!(
                     actual, expected,
                     "keysym={:#x} modifiers={:#x}",
@@ -6266,18 +6346,11 @@ mod tests {
             }
             // Ctrl-J stages the first candidate (せっか, no dictionary set).
             sekka_context_trigger(ctx);
-            // A second Ctrl-J enters reselection.
-            sekka_context_trigger(ctx);
-            // A third Ctrl-J (an explicit next-candidate key in the Selecting
-            // state) moves to the second candidate (セッカ).
-            let next = sekka_context_trigger(ctx);
-            assert_eq!(next, 1);
-            assert_eq!(preedit_string(ctx), "セッカ");
-
-            // Enter only moves the selection into the commit display state -
-            // nothing is sent to the application yet (revised D-08).
-            let confirmed = sekka_context_process_key_event(ctx, 0xFF0D, 0, 0);
-            assert_eq!(confirmed, 1);
+            // Ctrl-K switches the staged candidate to its katakana (セッカ, M008)
+            // without committing it (Enter in the candidate window commits since
+            // M013, so it no longer leaves a selection staged).
+            let switched = sekka_context_process_key_event(ctx, b'K' as u32, 0x4, 0);
+            assert_eq!(switched, 1);
             assert!(sekka_context_poll_output(ctx).is_null());
             assert_eq!(preedit_string(ctx), "セッカ");
 
@@ -6471,7 +6544,7 @@ mod tests {
         unsafe {
             let ctx = make_commit_display_state();
             sekka_context_trigger(ctx); // reselection
-            sekka_context_trigger(ctx); // next candidate (カ)
+            sekka_context_select_candidate(ctx, 1); // カ (a click)
             assert_eq!(preedit_string(ctx), "カ");
             assert_eq!(sekka_context_process_key_event(ctx, 0x3E, 0, 0), 1);
             assert_eq!(take_output(ctx), Some("カ".to_string()));
@@ -6770,7 +6843,7 @@ mod tests {
         unsafe {
             let ctx = sekka_context_new();
             reselection_is_entered_for_ka_without_a_dictionary(ctx);
-            sekka_context_process_key_event(ctx, b'j' as u32, MOD_CTRL, 0); // カ
+            sekka_context_select_candidate(ctx, 1); // カ (a click)
 
             let consumed = sekka_context_process_key_event(ctx, 0x20, 0, 0);
             assert_eq!(consumed, 1);
@@ -6791,7 +6864,7 @@ mod tests {
         unsafe {
             let ctx = sekka_context_new();
             reselection_is_entered_for_ka_without_a_dictionary(ctx);
-            sekka_context_process_key_event(ctx, b'j' as u32, MOD_CTRL, 0); // カ
+            sekka_context_select_candidate(ctx, 1); // カ (a click)
 
             let consumed = sekka_context_process_key_event(ctx, b'q' as u32, 0, 0);
             assert_eq!(consumed, 1);
@@ -7939,6 +8012,380 @@ mod tests {
             }
             // With nothing typed it is not consumed.
             assert_eq!(sekka_context_process_key_event(ctx, PLUS, 0, 0), 0);
+            free_handles(handles);
+        }
+    }
+
+    // === M013: paging, selection keys and Enter in the candidate window ===
+
+    const KP_ENTER: u32 = 0xFF8D;
+
+    /// The 12 dictionary words of かんじ (real data, see
+    /// `measures_how_learning_changes_the_keystroke_count`)
+    fn paging_dict_entries() -> Vec<(&'static str, Vec<DictEntry>)> {
+        let words = |list: &[&str]| list.iter().map(|w| DictEntry::new(*w)).collect();
+        vec![(
+            "かんじ",
+            words(&[
+                "漢字", "幹事", "監事", "感じ", "寛治", "莞爾", "完爾", "完治", "官寺", "換字",
+                "冠辞", "完児",
+            ]),
+        )]
+    }
+
+    /// Opens the candidate window of `Kanji` (Ctrl-J twice) and returns every
+    /// candidate in it
+    unsafe fn open_kanji_window(ctx: *mut SekkaContextFfi) -> Vec<String> {
+        unsafe {
+            for ch in "Kanji".chars() {
+                assert_eq!(sekka_context_process_key_event(ctx, ch as u32, 0, 0), 1);
+            }
+            assert_eq!(sekka_context_trigger(ctx), 1);
+            assert_eq!(sekka_context_trigger(ctx), 1);
+            assert_eq!((&*ctx).ctx.active().state(), ConversionState::Selecting);
+            assert_eq!(sekka_context_get_candidate_index(ctx), 0);
+            window_candidates(ctx)
+        }
+    }
+
+    /// The index of the head of every page, in order
+    fn page_starts(count: usize, size: usize) -> Vec<i32> {
+        (0..count).step_by(size).map(|i| i as i32).collect()
+    }
+
+    #[test]
+    fn set_selection_keys_accepts_and_rejects_values() {
+        // AC1: the default, accepted values, and rejected values keep the previous keys.
+        unsafe {
+            assert_eq!(
+                sekka_context_set_selection_keys(ptr::null_mut(), c"asdfjkl".as_ptr()),
+                0
+            );
+            let ctx = sekka_context_new();
+            assert_eq!(
+                (&*ctx).ctx.selection_keys(),
+                &['a', 's', 'd', 'f', 'j', 'k', 'l']
+            );
+            assert_eq!(sekka_context_set_selection_keys(ctx, ptr::null()), 0);
+            assert_eq!(
+                sekka_context_set_selection_keys(ctx, c"1234567890".as_ptr()),
+                1
+            );
+            for rejected in [
+                c"",
+                c"abcdefghijk",
+                c"Asdf",
+                c"as;d",
+                c"asda",
+                c"12345678901",
+            ] {
+                assert_eq!(
+                    sekka_context_set_selection_keys(ctx, rejected.as_ptr()),
+                    0,
+                    "{:?}",
+                    rejected
+                );
+                assert_eq!((&*ctx).ctx.selection_keys().len(), 10, "{:?}", rejected);
+                assert_eq!((&*ctx).ctx.selection_keys()[0], '1', "{:?}", rejected);
+            }
+            assert_eq!(
+                sekka_context_set_selection_keys(ctx, c"asdfjkl".as_ptr()),
+                1
+            );
+            assert_eq!((&*ctx).ctx.selection_keys().len(), 7);
+
+            // Nothing else changes: the romaji typed so far stays.
+            sekka_context_process_key_event(ctx, b'K' as u32, 0, 0);
+            assert_eq!(sekka_context_set_selection_keys(ctx, c"as".as_ptr()), 1);
+            assert_eq!(preedit_string(ctx), "K");
+            sekka_context_free(ctx);
+        }
+    }
+
+    #[test]
+    fn the_next_and_previous_page_keys_move_to_the_head_of_a_page() {
+        // AC2 (SC3, E1, N9): the trigger, Ctrl-J and Ctrl-N go to the head of the next
+        // page, Ctrl-P to the head of the previous page, wrapping at the ends, without
+        // committing or forwarding anything.
+        unsafe {
+            for (keys, size) in [(c"asdfjkl", 7usize), (c"1234567890", 10usize)] {
+                let handles = context_with_real_dicts(&paging_dict_entries());
+                let ctx = handles.ctx;
+                assert_eq!(sekka_context_set_selection_keys(ctx, keys.as_ptr()), 1);
+                let candidates = open_kanji_window(ctx);
+                assert!(candidates.len() > 10, "{:?}", candidates);
+                let starts = page_starts(candidates.len(), size);
+                assert!(starts.len() >= 2, "{:?}", starts);
+
+                let next_keys: [&dyn Fn() -> c_int; 3] = [
+                    &|| sekka_context_trigger(ctx),
+                    &|| sekka_context_process_key_event(ctx, b'J' as u32, CTRL, 0),
+                    &|| sekka_context_process_key_event(ctx, b'N' as u32, CTRL, 0),
+                ];
+                for next in next_keys {
+                    for step in 1..=starts.len() {
+                        assert_eq!(next(), 1);
+                        let expected = starts[step % starts.len()];
+                        assert_eq!(sekka_context_get_candidate_index(ctx), expected);
+                        assert_eq!(preedit_string(ctx), candidates[expected as usize]);
+                        assert_eq!(take_output(ctx), None);
+                        assert_eq!(sekka_context_take_forward_key(ctx), 0);
+                    }
+                }
+                for step in 1..=starts.len() {
+                    assert_eq!(
+                        sekka_context_process_key_event(ctx, b'P' as u32, CTRL, 0),
+                        1
+                    );
+                    let expected = starts[starts.len() - step];
+                    assert_eq!(sekka_context_get_candidate_index(ctx), expected);
+                    assert_eq!(take_output(ctx), None);
+                    assert_eq!(sekka_context_take_forward_key(ctx), 0);
+                }
+                assert_eq!(
+                    sekka_context_get_candidate_count(ctx),
+                    candidates.len() as c_int
+                );
+                free_handles(handles);
+            }
+
+            // A single page: the next and the previous page are its head.
+            let ctx = sekka_context_new();
+            reselection_is_entered_for_ka_without_a_dictionary(ctx);
+            sekka_context_select_candidate(ctx, 2);
+            sekka_context_trigger(ctx);
+            assert_eq!(sekka_context_get_candidate_index(ctx), 0);
+            sekka_context_select_candidate(ctx, 2);
+            sekka_context_process_key_event(ctx, b'P' as u32, CTRL, 0);
+            assert_eq!(sekka_context_get_candidate_index(ctx), 0);
+            assert_eq!(take_output(ctx), None);
+            sekka_context_free(ctx);
+        }
+    }
+
+    #[test]
+    fn a_selection_key_commits_the_candidate_at_its_position_on_the_shown_page() {
+        // AC2 (SC2, E2-E4): `d` commits the third candidate of the shown page without
+        // forwarding; a position with no candidate does nothing; `A`, `g` and `1` keep
+        // the "other key" path.
+        unsafe {
+            let handles = context_with_real_dicts(&paging_dict_entries());
+            let ctx = handles.ctx;
+
+            let candidates = open_kanji_window(ctx);
+            assert_eq!(sekka_context_process_key_event(ctx, b'd' as u32, 0, 0), 1);
+            assert_eq!(take_output(ctx), Some(candidates[2].clone()));
+            assert_eq!(take_output(ctx), None);
+            assert_eq!(sekka_context_take_forward_key(ctx), 0);
+            assert_eq!(sekka_context_get_candidate_count(ctx), 0);
+            assert_eq!(preedit_string(ctx), "");
+            // E5: the committed word went to the application and cannot be reselected.
+            assert_eq!(sekka_context_trigger(ctx), 0);
+
+            let candidates = open_kanji_window(ctx);
+            sekka_context_trigger(ctx);
+            assert_eq!(sekka_context_process_key_event(ctx, b'd' as u32, 0, 0), 1);
+            assert_eq!(take_output(ctx), Some(candidates[9].clone()));
+            assert_eq!(sekka_context_take_forward_key(ctx), 0);
+
+            // E2: on the last page a position with no candidate is consumed and changes nothing.
+            let candidates = open_kanji_window(ctx);
+            let last = *page_starts(candidates.len(), 7).last().unwrap();
+            assert!(candidates.len() - (last as usize) < 7, "{:?}", candidates);
+            sekka_context_process_key_event(ctx, b'P' as u32, CTRL, 0);
+            assert_eq!(sekka_context_get_candidate_index(ctx), last);
+            assert_eq!(sekka_context_process_key_event(ctx, b'l' as u32, 0, 0), 1);
+            assert_eq!(take_output(ctx), None);
+            assert_eq!(sekka_context_take_forward_key(ctx), 0);
+            assert_eq!((&*ctx).ctx.state(), ConversionState::Selecting);
+            assert_eq!(sekka_context_get_candidate_index(ctx), last);
+            assert_eq!(preedit_string(ctx), candidates[last as usize]);
+            sekka_context_process_key_event(ctx, ESCAPE, 0, 0);
+            sekka_context_reset(ctx);
+
+            // E3/E4: an uppercase letter and keys that are not selection keys confirm the
+            // selected candidate and start new romaji, as before.
+            for (keysym, typed) in [(b'A' as u32, "A"), (b'g' as u32, "g"), (b'1' as u32, "1")] {
+                let candidates = open_kanji_window(ctx);
+                sekka_context_trigger(ctx);
+                assert_eq!(sekka_context_process_key_event(ctx, keysym, 0, 0), 1);
+                assert_eq!(take_output(ctx), Some(candidates[7].clone()), "{}", typed);
+                assert_eq!(preedit_string(ctx), typed);
+                assert_eq!(sekka_context_take_forward_key(ctx), 0);
+                sekka_context_reset(ctx);
+            }
+
+            // Digits: ten candidates per page, `3` commits the third of the shown page.
+            assert_eq!(
+                sekka_context_set_selection_keys(ctx, c"1234567890".as_ptr()),
+                1
+            );
+            let candidates = open_kanji_window(ctx);
+            assert_eq!(sekka_context_process_key_event(ctx, b'3' as u32, 0, 0), 1);
+            assert_eq!(take_output(ctx), Some(candidates[2].clone()));
+            assert_eq!(sekka_context_take_forward_key(ctx), 0);
+            let candidates = open_kanji_window(ctx);
+            sekka_context_trigger(ctx);
+            assert_eq!(sekka_context_get_candidate_index(ctx), 10);
+            assert_eq!(sekka_context_process_key_event(ctx, b'3' as u32, 0, 0), 1);
+            assert_eq!(take_output(ctx), Some(candidates[12].clone()));
+            // With digits, a letter of the old keys is an "other key".
+            let candidates = open_kanji_window(ctx);
+            assert_eq!(sekka_context_process_key_event(ctx, b'd' as u32, 0, 0), 1);
+            assert_eq!(take_output(ctx), Some(candidates[0].clone()));
+            assert_eq!(preedit_string(ctx), "d");
+
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn enter_in_the_candidate_window_commits_and_forwards_like_the_first_candidate() {
+        // AC3 (SC1, N8): Enter, KP_Enter and Ctrl-M commit the selected candidate and
+        // set the forward flag, the same output as Enter on the staged first candidate.
+        unsafe {
+            let handles = context_with_real_dicts(&paging_dict_entries());
+            let ctx = handles.ctx;
+
+            // Enter on the staged first candidate (unchanged).
+            for ch in "Kanji".chars() {
+                sekka_context_process_key_event(ctx, ch as u32, 0, 0);
+            }
+            sekka_context_trigger(ctx);
+            assert_eq!(sekka_context_process_key_event(ctx, RETURN, 0, 0), 1);
+            let staged_output = take_output(ctx);
+            assert_eq!(staged_output, Some("漢字".to_string()));
+            assert_eq!(sekka_context_take_forward_key(ctx), 1);
+
+            // `Kanji` Ctrl-J Ctrl-J Enter gives the same output.
+            for (keysym, modifiers) in [
+                (RETURN, 0u32),
+                (KP_ENTER, 0),
+                (b'm' as u32, CTRL),
+                (b'M' as u32, CTRL),
+            ] {
+                open_kanji_window(ctx);
+                assert_eq!(
+                    sekka_context_process_key_event(ctx, keysym, modifiers, 0),
+                    1
+                );
+                assert_eq!(take_output(ctx), staged_output, "keysym={:#x}", keysym);
+                assert_eq!(take_output(ctx), None);
+                assert_eq!(sekka_context_take_forward_key(ctx), 1);
+                assert_eq!(sekka_context_get_candidate_count(ctx), 0);
+                assert_eq!(preedit_string(ctx), "");
+            }
+
+            // On another page, the selected candidate is committed and learned like
+            // any commit: it comes first at the next conversion.
+            let candidates = open_kanji_window(ctx);
+            sekka_context_trigger(ctx);
+            assert_eq!(sekka_context_process_key_event(ctx, RETURN, 0, 0), 1);
+            assert_eq!(take_output(ctx), Some(candidates[7].clone()));
+            assert_eq!(sekka_context_take_forward_key(ctx), 1);
+            for ch in "Kanji".chars() {
+                sekka_context_process_key_event(ctx, ch as u32, 0, 0);
+            }
+            sekka_context_trigger(ctx);
+            assert_eq!(preedit_string(ctx), candidates[7]);
+
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn selection_keys_work_in_the_registration_window_and_enter_finishes() {
+        // AC3 (E6): inside word registration a selection key puts the candidate into
+        // the word being assembled, the keys set while registering apply there, and
+        // Enter finishes the registration.
+        unsafe {
+            let handles = context_with_real_dicts(&paging_dict_entries());
+            let ctx = handles.ctx;
+            for ch in "Kanji".chars() {
+                sekka_context_process_key_event(ctx, ch as u32, 0, 0);
+            }
+            sekka_context_trigger(ctx);
+            assert_eq!(
+                sekka_context_process_key_event(ctx, b'r' as u32, CTRL, 0),
+                1
+            );
+            assert_eq!(sekka_context_is_registering(ctx), 1);
+            assert_eq!(
+                sekka_context_set_selection_keys(ctx, c"1234567890".as_ptr()),
+                1
+            );
+
+            let candidates = open_kanji_window(ctx);
+            sekka_context_trigger(ctx);
+            assert_eq!(sekka_context_get_candidate_index(ctx), 10);
+            assert_eq!(sekka_context_process_key_event(ctx, b'2' as u32, 0, 0), 1);
+            assert_eq!(sekka_context_is_registering(ctx), 1);
+            assert_eq!(sekka_context_get_candidate_count(ctx), 0);
+            assert_eq!(preedit_string(ctx), candidates[11]);
+            assert_eq!(take_output(ctx), None);
+            assert_eq!(sekka_context_take_forward_key(ctx), 0);
+
+            assert_eq!(sekka_context_process_key_event(ctx, RETURN, 0, 0), 1);
+            assert_eq!(take_output(ctx), Some(candidates[11].clone()));
+            assert_eq!(sekka_context_is_registering(ctx), 0);
+            assert_eq!(sekka_context_take_forward_key(ctx), 0);
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn cancel_after_moving_pages_returns_to_the_candidate_before_reselection() {
+        // AC3 (E7): Esc and Ctrl-G after a page move put back the staged candidate.
+        unsafe {
+            let handles = context_with_real_dicts(&paging_dict_entries());
+            let ctx = handles.ctx;
+            for (keysym, modifiers) in [(ESCAPE, 0u32), (b'G' as u32, CTRL)] {
+                open_kanji_window(ctx);
+                sekka_context_trigger(ctx);
+                sekka_context_trigger(ctx);
+                assert_ne!(sekka_context_get_candidate_index(ctx), 0);
+                assert_eq!(
+                    sekka_context_process_key_event(ctx, keysym, modifiers, 0),
+                    1
+                );
+                assert_eq!(sekka_context_get_candidate_count(ctx), 0);
+                assert_eq!(preedit_string(ctx), "漢字");
+                assert_eq!(take_output(ctx), None);
+                assert_eq!(sekka_context_take_forward_key(ctx), 0);
+                sekka_context_reset(ctx);
+            }
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn hint_narrowed_candidates_are_split_into_pages() {
+        // AC3 (E8): the candidates the hint narrowed are what the pages split.
+        unsafe {
+            let words = |list: &[&str]| list.iter().map(|w| DictEntry::new(*w)).collect();
+            let handles = context_with_real_dicts(&[
+                ("かんじ", words(&["漢字", "幹事", "換字", "監事", "字幕"])),
+                ("じ", words(&["字", "時"])),
+            ]);
+            let ctx = handles.ctx;
+            assert_eq!(sekka_context_set_hint_key(ctx, SEMI), 1);
+            assert_eq!(sekka_context_set_selection_keys(ctx, c"as".as_ptr()), 1);
+            for ch in "Kanji;ji".chars() {
+                assert_eq!(sekka_context_process_key_event(ctx, ch as u32, 0, 0), 1);
+            }
+            sekka_context_trigger(ctx);
+            sekka_context_trigger(ctx);
+            let narrowed = window_candidates(ctx);
+            assert_eq!(narrowed, vec!["漢字", "換字", "字幕"]);
+
+            sekka_context_trigger(ctx);
+            assert_eq!(sekka_context_get_candidate_index(ctx), 2);
+            sekka_context_trigger(ctx);
+            assert_eq!(sekka_context_get_candidate_index(ctx), 0);
+            sekka_context_process_key_event(ctx, b'P' as u32, CTRL, 0);
+            assert_eq!(sekka_context_get_candidate_index(ctx), 2);
+            assert_eq!(sekka_context_process_key_event(ctx, b'a' as u32, 0, 0), 1);
+            assert_eq!(take_output(ctx), Some("字幕".to_string()));
             free_handles(handles);
         }
     }

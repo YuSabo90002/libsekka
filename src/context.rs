@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use crate::dictionary::{DictError, Dictionary, DictionaryMode, RomanKey};
 use crate::fuzzy::{fuzzy_filter_roman, FuzzySearchConfig};
 use crate::hint;
+use crate::key_options::DEFAULT_SELECTION_KEYS;
 use crate::romaji::romaji_to_kana;
 use crate::roman_index;
 use crate::symspell;
@@ -357,6 +358,9 @@ pub struct SekkaContext {
     /// candidates are built (Ctrl-J, the guide), so a change made while typing
     /// applies from the next Ctrl-J.
     hint_key: Option<char>,
+    /// The keys that pick a candidate on the shown page of the candidate window
+    /// (M013), in label order. Their number is the page size. Never empty.
+    selection_keys: Vec<char>,
 }
 
 /// D-169 — only okuri-nashi `CaseBased` / all-lowercase `HiraganaConvertible`
@@ -476,7 +480,35 @@ impl SekkaContext {
             registration: None,
             guide_deadline: None,
             hint_key: None,
+            selection_keys: DEFAULT_SELECTION_KEYS.chars().collect(),
         }
+    }
+
+    /// Sets the keys that pick a candidate in the candidate window (M013)
+    ///
+    /// `keys` lists the labels in order and their number is the page size. The
+    /// caller validates it (`key_options::is_valid_selection_keys`); an empty
+    /// `keys` is ignored so the page size never becomes zero. Also applies to
+    /// every word-registration step in progress. Nothing else changes: the
+    /// romaji, the candidates and the selected index stay as they are.
+    pub fn set_selection_keys(&mut self, keys: &str) {
+        if keys.is_empty() {
+            return;
+        }
+        self.selection_keys = keys.chars().collect();
+        if let Some(session) = self.registration.as_mut() {
+            session.inner.set_selection_keys(keys);
+        }
+    }
+
+    /// The keys that pick a candidate in the candidate window, in label order (M013)
+    pub fn selection_keys(&self) -> &[char] {
+        &self.selection_keys
+    }
+
+    /// The number of candidates on one page of the candidate window (M013)
+    pub fn page_size(&self) -> usize {
+        self.selection_keys.len()
     }
 
     /// Sets the hint key (M012), or turns hints off with `None`
@@ -520,8 +552,8 @@ impl SekkaContext {
     /// Processes key input
     ///
     /// When `is_ctrl_j` is true:
-    /// - in the Selecting state, advance to the next candidate (upstream's "next
-    ///   candidate" key)
+    /// - in the Selecting state, move to the head of the next page (M013,
+    ///   `next_page`)
     /// - in the Input state with a non-empty romaji buffer, convert and place the first
     ///   candidate in the preedit (revised D-08; nothing is sent to the application yet)
     /// - in the Input state with an empty romaji buffer, enter reselection mode when
@@ -537,7 +569,7 @@ impl SekkaContext {
         if is_ctrl_j {
             return match self.state {
                 ConversionState::Selecting => {
-                    self.next_candidate();
+                    self.next_page();
                     true
                 }
                 ConversionState::Input if !self.romaji_buffer.is_empty() => {
@@ -845,6 +877,7 @@ impl SekkaContext {
         let mut inner = SekkaContext::new();
         inner.dictionaries = self.dictionaries.clone();
         inner.hint_key = self.hint_key;
+        inner.selection_keys = self.selection_keys.clone();
 
         self.registration = Some(Box::new(RegistrationSession {
             reading: last.reading.clone(),
@@ -1341,7 +1374,11 @@ impl SekkaContext {
         }
     }
 
-    /// Selects the next candidate (Ctrl-J during reselection, and so on)
+    /// Selects the next candidate, one step at a time
+    ///
+    /// The keys of the candidate window move by page (`next_page`, M013); this
+    /// single step is what a candidate click walks with
+    /// (`sekka_context_select_candidate`).
     pub fn next_candidate(&mut self) {
         if self.state != ConversionState::Selecting || self.candidates.is_empty() {
             return;
@@ -1356,7 +1393,7 @@ impl SekkaContext {
         self.update_preedit_from_candidate();
     }
 
-    /// Selects the previous candidate (Ctrl-P during reselection)
+    /// Selects the previous candidate, one step at a time (see `next_candidate`)
     pub fn prev_candidate(&mut self) {
         if self.state != ConversionState::Selecting || self.candidates.is_empty() {
             return;
@@ -1370,8 +1407,79 @@ impl SekkaContext {
         self.update_preedit_from_candidate();
     }
 
+    /// The index of the first candidate on the page the selected candidate is on
+    /// (M013)
+    fn page_start(&self) -> usize {
+        let index = self.candidate_index.max(0) as usize;
+        let size = self.page_size();
+        (index / size) * size
+    }
+
+    /// Selects the head of the next page of the candidate window (the trigger,
+    /// Ctrl-J and Ctrl-N during reselection, M013)
+    ///
+    /// Past the last page it wraps to the first page; with a single page it
+    /// selects the head of that page. Nothing is committed and nothing is sent
+    /// to the application. Does nothing outside the Selecting state.
+    pub fn next_page(&mut self) {
+        if self.state != ConversionState::Selecting || self.candidates.is_empty() {
+            return;
+        }
+        let next = self.page_start() + self.page_size();
+        self.candidate_index = if next < self.candidates.len() {
+            next as i32
+        } else {
+            0
+        };
+        self.update_preedit_from_candidate();
+    }
+
+    /// Selects the head of the previous page of the candidate window (Ctrl-P
+    /// during reselection, M013)
+    ///
+    /// Before the first page it wraps to the last page; with a single page it
+    /// selects the head of that page. Nothing is committed and nothing is sent
+    /// to the application. Does nothing outside the Selecting state.
+    pub fn prev_page(&mut self) {
+        if self.state != ConversionState::Selecting || self.candidates.is_empty() {
+            return;
+        }
+        let size = self.page_size();
+        let start = self.page_start();
+        self.candidate_index = if start >= size {
+            (start - size) as i32
+        } else {
+            (((self.candidates.len() - 1) / size) * size) as i32
+        };
+        self.update_preedit_from_candidate();
+    }
+
+    /// Commits the candidate a selection key picks on the shown page (M013)
+    ///
+    /// When `ch` is one of the selection keys, the candidate at that key's
+    /// position on the page of the selected candidate is selected and committed
+    /// right away (`finalize_staged`, learning as any commit). When the page has
+    /// no candidate at that position nothing changes. Either way the key is
+    /// consumed and true is returned. False (nothing changes) when `ch` is not a
+    /// selection key or outside the Selecting state.
+    pub fn select_by_label(&mut self, ch: char) -> bool {
+        if self.state != ConversionState::Selecting {
+            return false;
+        }
+        let Some(position) = self.selection_keys.iter().position(|&k| k == ch) else {
+            return false;
+        };
+        let target = self.page_start() + position;
+        if target < self.candidates.len() {
+            self.candidate_index = target as i32;
+            self.update_preedit_from_candidate();
+            self.finalize_staged();
+        }
+        true
+    }
+
     /// Moves the candidate selected during reselection into the commit display state
-    /// (Enter, revised D-08)
+    /// (revised D-08)
     ///
     /// Nothing is sent to the application yet. It updates `last_commit` with the confirmed
     /// string and the whole candidate list, so a second Ctrl-J from the commit display
@@ -3135,8 +3243,11 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_j_during_reselection_advances_to_the_next_candidate() {
+    fn ctrl_j_during_reselection_advances_to_the_next_page() {
+        // M013: Ctrl-J moves to the head of the next page; with three candidates
+        // per page the four candidates of Ka make two pages.
         let mut ctx = SekkaContext::new();
+        ctx.set_selection_keys("asd");
         commit_then_reselect(&mut ctx, "Ka");
         assert_eq!(ctx.state(), ConversionState::Selecting);
         assert_eq!(ctx.get_candidate_index(), 0);
@@ -3144,7 +3255,10 @@ mod tests {
         let consumed = ctx.process_key('\0', true);
         assert!(consumed);
         assert_eq!(ctx.state(), ConversionState::Selecting);
-        assert_eq!(ctx.get_candidate_index(), 1);
+        assert_eq!(ctx.get_candidate_index(), 3);
+
+        ctx.process_key('\0', true);
+        assert_eq!(ctx.get_candidate_index(), 0);
     }
 
     #[test]
@@ -7182,8 +7296,9 @@ mod tests {
             vec!["超", "長", "ちょう>", "チョウ>", "ｃｈｏｕ＞", "chou>"],
             "no fuzzy hit (著 of ちょ>, 蝶 of ちょう) may join a marked reading (M9)"
         );
-        // E6: Ctrl-J during reselection cycles through the prefix candidates.
-        ctx.process_key('\0', true);
+        // E6: the candidate window cycles through the prefix candidates (one step
+        // at a time with `next_candidate`; Ctrl-J moves by page since M013).
+        ctx.next_candidate();
         assert_eq!(ctx.get_preedit(), "長");
     }
 

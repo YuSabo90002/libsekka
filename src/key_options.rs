@@ -50,6 +50,26 @@ pub fn is_valid_hint_keysym(keysym: u32) -> bool {
     is_valid_sticky_keysym(keysym) && !matches!(keysym, 0x2D | 0x2F | 0x3E)
 }
 
+/// The keys that pick a candidate in the candidate window by default (M013,
+/// ddskk's `skk-henkan-show-candidates-keys`)
+pub const DEFAULT_SELECTION_KEYS: &str = "asdfjkl";
+
+/// The most keys `is_valid_selection_keys` accepts (one page of candidates)
+pub const MAX_SELECTION_KEYS: usize = 10;
+
+/// Whether `keys` is accepted as the keys that pick a candidate (M013)
+///
+/// Accepts 1 to `MAX_SELECTION_KEYS` characters, each a lowercase ASCII letter
+/// (`a`-`z`) or a digit (`0`-`9`), with no character repeated. The order of the
+/// characters is the order of the labels, and their number is the page size.
+pub fn is_valid_selection_keys(keys: &[u8]) -> bool {
+    (1..=MAX_SELECTION_KEYS).contains(&keys.len())
+        && keys
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && keys.iter().enumerate().all(|(i, b)| !keys[..i].contains(b))
+}
+
 /// The options set by the frontend
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct KeyOptions {
@@ -287,6 +307,19 @@ mod tests {
     use super::*;
 
     const SEMI: u32 = b';' as u32;
+
+    #[test]
+    fn selection_keys_accept_lowercase_letters_and_digits_without_repeats() {
+        assert!(is_valid_selection_keys(DEFAULT_SELECTION_KEYS.as_bytes()));
+        assert!(is_valid_selection_keys(b"1234567890"));
+        assert!(is_valid_selection_keys(b"a"));
+        assert!(!is_valid_selection_keys(b""));
+        assert!(!is_valid_selection_keys(b"abcdefghijk"));
+        assert!(!is_valid_selection_keys(b"Asdf"));
+        assert!(!is_valid_selection_keys(b"as;d"));
+        assert!(!is_valid_selection_keys(b"asda"));
+        assert!(!is_valid_selection_keys(b"as df"));
+    }
 
     fn process(keysym: u32) -> PressAction {
         PressAction::Process {
