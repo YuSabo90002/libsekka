@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use crate::dictionary::{DictError, Dictionary, DictionaryMode, RomanKey};
 use crate::fuzzy::{fuzzy_filter_roman, FuzzySearchConfig};
 use crate::hint;
+use crate::kana_romaji::kana_to_hepburn;
 use crate::key_options::DEFAULT_SELECTION_KEYS;
 use crate::romaji::romaji_to_kana;
 use crate::roman_index;
@@ -2268,28 +2269,45 @@ impl SekkaContext {
             }
         }
 
-        // The upstream-conformant sort (lines 403-434 of `sekka-jisyo-approximate-search`
-        // plus the ascending length difference from the query of lines 222-233 of
-        // `sekka-symspell-search`):
-        // ascending distance -> okuri-ari keys last (no `query-is-kana` branch is needed
-        // here because the stem_kana reaching this function is always on the kana side) ->
-        // ascending length difference from the query -> ascending kana key (the last stage
-        // does not exist upstream; it is a deterministic tie-break aligned with the "ties by
-        // ascending kana key" style fuzzy.rs already uses. CONTEXT.md Claude's Discretion).
-        let stem_kana_len = stem_kana.chars().count() as isize;
-        symspell_hits.sort_by(|(a_key, a_dist), (b_key, b_dist)| {
-            a_dist
-                .cmp(b_dist)
-                .then_with(|| {
-                    roman_index::ends_with_ascii_alpha(a_key)
-                        .cmp(&roman_index::ends_with_ascii_alpha(b_key))
-                })
-                .then_with(|| {
-                    let a_len_diff = (a_key.chars().count() as isize - stem_kana_len).abs();
-                    let b_len_diff = (b_key.chars().count() as isize - stem_kana_len).abs();
-                    a_len_diff.cmp(&b_len_diff)
-                })
-                .then_with(|| a_key.cmp(b_key))
+        // tier-1 key order. This departs from upstream sekka: upstream
+        // (`sekka-jisyo-approximate-search` lines 403-434 plus the length difference of
+        // `sekka-symspell-search` lines 222-233) sorts by distance -> okuri-ari last ->
+        // length difference, which always puts a same-length substitution key ahead of a key
+        // that adds one kana to the reading, burying the intended word when the user dropped
+        // the last kana of the reading. Two stages are inserted before the length difference
+        // so that such trailing-omission keys come first. The full order (all ascending):
+        // 1. distance;
+        // 2. okuri-ari keys last. Kept ahead of the romaji stages because an okuri-ari key
+        //    such as `かんj` normalizes to `kanj` and would look deceptively close in romaji
+        //    (no `query-is-kana` branch is needed: stem_kana here is always kana);
+        // 3. trailing-extension keys first: the key starts with stem_kana and is exactly
+        //    one character longer;
+        // 4. Levenshtein distance between the Hepburn romaji of stem_kana and of the key
+        //    (both normalized with `kana_to_hepburn`, not the raw typed romaji), so an added
+        //    kana with a shorter romaji comes earlier;
+        // 5. length difference from stem_kana, in characters;
+        // 6. kana key, as the final deterministic tie-break (absent upstream; it matches the
+        //    "ties by ascending kana key" style fuzzy.rs already uses).
+        // The order is per key, so candidates within one key keep their dictionary order.
+        // Because keys are now looked up in this order, when the same display comes from
+        // several distance-1 keys, both its position and the reading recorded in the user
+        // dictionary on commit (first-wins in `merge_candidate` and `learn_pair`) follow the
+        // key that comes first under this order.
+        // Romaji is computed once for stem_kana and once per key (cached sort key), and
+        // non-kana characters (`#`, ASCII) pass through `kana_to_hepburn` unchanged.
+        let stem_kana_len = stem_kana.chars().count();
+        let stem_hepburn = kana_to_hepburn(stem_kana);
+        symspell_hits.sort_by_cached_key(|(key, dist)| {
+            let key_len = key.chars().count();
+            let is_extension = key_len == stem_kana_len + 1 && key.starts_with(stem_kana);
+            (
+                *dist,
+                roman_index::ends_with_ascii_alpha(key),
+                !is_extension,
+                strsim::levenshtein(&stem_hepburn, &kana_to_hepburn(key)),
+                key_len.abs_diff(stem_kana_len),
+                key.clone(),
+            )
         });
 
         // D-97: no cap on the count. Every key after the sort becomes a candidate.
@@ -4196,6 +4214,125 @@ mod tests {
             "looking up the same input twice should return exactly the same order: {:?} vs {:?}",
             first, second
         );
+    }
+
+    /// Builds a context over an `ImmutableFileDict` (with a SymSpell index, so paths 3 and 4
+    /// run) holding one display per kana key.
+    fn symspell_order_context(tmp: &Path, keys: &[(&str, &str)]) -> SekkaContext {
+        let mut entries: BTreeMap<String, Vec<DictEntry>> = BTreeMap::new();
+        for (key, display) in keys {
+            entries.insert(key.to_string(), vec![DictEntry::new(*display)]);
+        }
+        let path = tmp.join("test.dict");
+        dict_format::write_dict(&path, &entries).expect("write_dict failed");
+        let dict = ImmutableFileDict::open(&path).expect("failed to open the dictionary");
+        let mut ctx = SekkaContext::new();
+        ctx.add_dictionary(Arc::new(dict));
+        ctx
+    }
+
+    /// The full tier-1 order on a dictionary mixing trailing-extension keys (one whose added
+    /// kana has a one-letter romaji and one whose added kana has a two-letter romaji),
+    /// substitution keys, a deletion key and an okuri-ari key: trailing extensions first
+    /// (shorter romaji distance first), then the rest by romaji distance and length
+    /// difference, with the okuri-ari key last. The previous order (length difference
+    /// first) put the substitution keys ahead of the extensions.
+    #[test]
+    fn symspell_tier_1_full_order_on_a_mixed_dictionary() {
+        let tmp = tempfile::tempdir().expect("failed to create a temporary directory");
+        let ctx = symspell_order_context(
+            tmp.path(),
+            &[
+                ("か", "deletion"),
+                ("かし", "substitution_shi"),
+                ("かす", "substitution_su"),
+                ("かさい", "extension_i"),
+                ("かさね", "extension_ne"),
+                ("かさj", "okuri_ari"),
+            ],
+        );
+
+        let candidates = ctx.lookup_dictionary("zzz", "かさ", "", "");
+        let displays: Vec<&str> = candidates.iter().map(|c| c.display.as_str()).collect();
+        assert_eq!(
+            displays,
+            vec![
+                "extension_i",
+                "extension_ne",
+                "substitution_su",
+                "substitution_shi",
+                "deletion",
+                "okuri_ari",
+            ],
+            "tier 1 should be: extensions (by romaji distance) -> others (by romaji distance, then length difference) -> okuri-ari: {:?}",
+            displays
+        );
+    }
+
+    /// E1: keys tied on every new stage (all trailing extensions with the same romaji
+    /// distance and length difference) fall back to ascending kana key, and two lookups
+    /// return exactly the same order.
+    #[test]
+    fn symspell_ties_under_the_new_order_fall_back_to_ascending_kana_key() {
+        let tmp = tempfile::tempdir().expect("failed to create a temporary directory");
+        let ctx = symspell_order_context(
+            tmp.path(),
+            &[
+                ("かさお", "D"),
+                ("かさえ", "C"),
+                ("かさい", "B"),
+                ("かさあ", "A_last_display"),
+            ],
+        );
+
+        let lookup = || -> Vec<String> {
+            ctx.lookup_dictionary("zzz", "かさ", "", "")
+                .iter()
+                .map(|c| c.display.clone())
+                .collect()
+        };
+        let first = lookup();
+        assert_eq!(
+            first,
+            vec!["A_last_display", "B", "C", "D"],
+            "ties should be broken by ascending kana key: {:?}",
+            first
+        );
+        let second = lookup();
+        assert_eq!(first, second, "the order should be deterministic");
+    }
+
+    /// Keys holding non-kana characters (`#`, ASCII letters) at distance 1 pass through
+    /// `kana_to_hepburn` unchanged: the sort neither panics nor varies between lookups.
+    #[test]
+    fn symspell_order_handles_non_kana_keys_without_panicking() {
+        let tmp = tempfile::tempdir().expect("failed to create a temporary directory");
+        let ctx = symspell_order_context(
+            tmp.path(),
+            &[
+                ("かさ#", "hash_extension"),
+                ("#さ", "hash_substitution"),
+                ("かa", "ascii_substitution"),
+                ("かさb", "okuri_ari"),
+                ("かさい", "extension_i"),
+                ("かし", "substitution_shi"),
+            ],
+        );
+
+        let lookup = || -> Vec<String> {
+            ctx.lookup_dictionary("zzz", "かさ", "", "")
+                .iter()
+                .map(|c| c.display.clone())
+                .collect()
+        };
+        let first = lookup();
+        assert!(
+            first.iter().any(|d| d == "extension_i"),
+            "the kana extension key should still be a candidate: {:?}",
+            first
+        );
+        let second = lookup();
+        assert_eq!(first, second, "the order should be deterministic");
     }
 
     // === The symbol branch (branch 6, D-22 to D-25) ===
