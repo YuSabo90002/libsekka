@@ -137,7 +137,7 @@ GPL-3.0-or-later。詳細は [LICENSE](LICENSE)。
 - `src/candidate.rs` — `emacs/sekka-sharp-number.el`、`emacs/sekka-tests.el`
 - `src/conversion.rs` — `emacs/sekka-henkan.el`
 
-上記以外のファイルも変換の**挙動**は本家に準拠させているが、コードの移植は行っていない。
+上記以外のファイルはコードを移植していない。変換の挙動は本家を手本にしているが、意図して本家から変えた所がある（例: 0.11.0 からの、SymSpell の段の中の候補の並べ方）。
 
 辞書データ（SKK-JISYO.L、<https://github.com/skk-dev/dict>）は GPL-2.0 以降であり、
 本リポジトリには含まれない。`sekka-dict-tool` が生成する `master-dict.db` はその派生物で

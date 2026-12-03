@@ -152,7 +152,7 @@ carry Kiyoka Nishiyama's copyright and the upstream source in their SPDX headers
 - `src/candidate.rs` - `emacs/sekka-sharp-number.el`, `emacs/sekka-tests.el`
 - `src/conversion.rs` - `emacs/sekka-henkan.el`
 
-Other files follow upstream's **behaviour** as well, but no code was ported into them.
+No code was ported into the other files. Their conversion behaviour takes upstream as a model, but some parts deliberately differ from upstream (for example, the order of candidates within the SymSpell stage since 0.11.0).
 
 The dictionary data (SKK-JISYO.L, <https://github.com/skk-dev/dict>) is GPL-2.0-or-later and
 is not included in this repository. Note that the `master-dict.db` produced by
