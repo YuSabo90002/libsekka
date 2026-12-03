@@ -74,7 +74,7 @@ the installation section of the fcitx5-sekka README). This section covers libsek
 ### Nix and NixOS
 
 `packages.x86_64-linux.default` of the flake in this repository provides libsekka
-(`lib/libsekka.so.0.11`, `lib/pkgconfig/sekka.pc`, `include/sekka/sekka.h` and
+(`lib/libsekka.so.0.12`, `lib/pkgconfig/sekka.pc`, `include/sekka/sekka.h` and
 `bin/sekka-dict-tool`). There are no outputs for systems other than x86_64-linux.
 
 ```sh
