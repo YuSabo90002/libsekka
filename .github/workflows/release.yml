@@ -1,0 +1,87 @@
+name: Release
+
+# Pushing a v* tag builds the distribution packages and creates (or updates) the GitHub
+# Release of that tag. Branch pushes, other tags and pull requests never run this workflow.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  check-version:
+    name: Check the tag against Cargo.toml
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # A re-run uses the same commit, so a mismatch can only be fixed by a new tag: stop here,
+      # before anything is built or published.
+      - name: Compare the tag with the [package] version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n '/^\[package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::tag $TAG does not match the Cargo.toml version $version (expected v$version)"
+            exit 1
+          fi
+
+  packages:
+    name: Package (${{ matrix.image }})
+    needs: check-version
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: true
+      matrix:
+        # The releases whose fcitx5 is 5.1.13 or later (see .github/release-notes.md).
+        image: ["ubuntu:26.04", "fedora:44", "fedora:45"]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the package
+        run: bash packaging/build-packages.sh dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ strategy.job-index }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Create or update the GitHub Release
+    needs: packages
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # Serialize runs for the same tag: replacing an attachment is not atomic.
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: packages-*
+          path: dist
+          merge-multiple: true
+      - name: Write SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum -- *.deb *.rpm > SHA256SUMS
+          cat SHA256SUMS
+      # An existing Release of the tag is updated rather than created again, and attachments
+      # with the same name are replaced (overwrite_files defaults to true), so a re-run does
+      # not duplicate anything.
+      - uses: softprops/action-gh-release@v3
+        with:
+          name: libsekka ${{ github.ref_name }}
+          body_path: .github/release-notes.md
+          files: |
+            dist/*.deb
+            dist/*.rpm
+            dist/SHA256SUMS
+          fail_on_unmatched_files: true

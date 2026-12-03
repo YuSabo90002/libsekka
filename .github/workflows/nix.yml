@@ -1,0 +1,49 @@
+name: Nix
+
+# Builds the flake package and pushes the result to the public Cachix cache `sekka`
+# (https://sekka.cachix.org). The existing CI workflow (ci.yml) is left as it is.
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: nix build (push to Cachix)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: cachix/install-nix-action@v32
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+
+      # The token is used here and nowhere else. Pull requests (forks included) never push:
+      # skipPush is true for them, and a fork gets an empty secret anyway. Pushing a store
+      # path that is already in the cache is a no-op, so a re-run does not fail.
+      - uses: cachix/cachix-action@v17
+        with:
+          name: sekka
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          skipPush: ${{ github.event_name == 'pull_request' }}
+
+      - name: Build
+        run: nix build .#default --print-build-logs
+
+      - name: Check the package contents
+        run: |
+          set -eux
+          # SONAME: libsekka.so.0.<minor> while the major version is 0, libsekka.so.<major> after.
+          version=$(sed -n '/^\[package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
+          major=${version%%.*}
+          minor=${version#*.}
+          minor=${minor%%.*}
+          if [ "$major" = 0 ]; then soname="0.$minor"; else soname="$major"; fi
+          test -e "result/lib/libsekka.so.$soname"
+          test -f result/lib/pkgconfig/sekka.pc
+          test -x result/bin/sekka-dict-tool
+          test "$(PKG_CONFIG_PATH=result/lib/pkgconfig pkg-config --modversion sekka)" = "$version"
