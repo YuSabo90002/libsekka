@@ -1,0 +1,56 @@
+# nFPM configuration for the libsekka .deb/.rpm.
+#
+# Used by packaging/build-packages.sh only. It runs nFPM from the staging root that
+# `cargo cinstall --destdir` installed into, so every `src` below is relative to that root.
+# The .deb is built for Ubuntu (libdir /usr/lib/x86_64-linux-gnu) and the .rpm for Fedora
+# (libdir /usr/lib64), so the contents are listed per packager in `overrides` (an override's
+# `contents` replaces the top-level list rather than extending it).
+# The script sets:
+#   SEKKA_VERSION  the [package] version of Cargo.toml (no version is written here)
+#   SEKKA_RELEASE  the package release, e.g. "1~ubuntu26.04" or "1.fc44"
+name: libsekka
+arch: amd64
+platform: linux
+version: ${SEKKA_VERSION}
+version_schema: none
+release: ${SEKKA_RELEASE}
+section: libs
+priority: optional
+maintainer: yuta <yusabo90002@gmail.com>
+description: |-
+  Japanese kana-kanji conversion library implementing the Sekka input model.
+  The shared library, its C header and pkg-config file (sekka.pc), and
+  sekka-dict-tool, which converts SKK-JISYO dictionaries into the Sekka master
+  dictionary format.
+vendor: Sekka
+homepage: https://github.com/YuSabo90002/libsekka
+license: GPL-3.0-or-later
+
+overrides:
+  deb:
+    contents:
+      - src: usr/lib/x86_64-linux-gnu/libsekka.so*
+        dst: /usr/lib/x86_64-linux-gnu/
+      - src: usr/lib/x86_64-linux-gnu/pkgconfig/sekka.pc
+        dst: /usr/lib/x86_64-linux-gnu/pkgconfig/sekka.pc
+      - src: usr/include/sekka/sekka.h
+        dst: /usr/include/sekka/sekka.h
+      - src: usr/bin/sekka-dict-tool
+        dst: /usr/bin/sekka-dict-tool
+      - src: usr/share/doc/libsekka/LICENSE
+        dst: /usr/share/doc/libsekka/LICENSE
+  rpm:
+    contents:
+      - src: usr/lib64/libsekka.so*
+        dst: /usr/lib64/
+      - src: usr/lib64/pkgconfig/sekka.pc
+        dst: /usr/lib64/pkgconfig/sekka.pc
+      - src: usr/include/sekka/sekka.h
+        dst: /usr/include/sekka/sekka.h
+      - src: usr/bin/sekka-dict-tool
+        dst: /usr/bin/sekka-dict-tool
+      - src: usr/share/doc/libsekka/LICENSE
+        dst: /usr/share/doc/libsekka/LICENSE
+
+rpm:
+  group: System Environment/Libraries
