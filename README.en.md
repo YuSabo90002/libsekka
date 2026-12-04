@@ -129,7 +129,7 @@ version and attaches the packages. Packages are provided only for the following 
 
 | Distribution | Package |
 |---|---|
-| Ubuntu 26.04 LTS | `libsekka_<version>-1~ubuntu26.04_amd64.deb` |
+| Ubuntu 26.04 LTS | `libsekka_<version>-1.ubuntu26.04_amd64.deb` |
 | Fedora 44 | `libsekka-<version>-1.fc44.x86_64.rpm` |
 | Fedora 45 | `libsekka-<version>-1.fc45.x86_64.rpm` |
 
@@ -144,7 +144,7 @@ sha256sum -c --ignore-missing SHA256SUMS
 Then install the package (on Fedora 45, read `fc44` as `fc45`):
 
 ```sh
-sudo apt install ./libsekka_<version>-1~ubuntu26.04_amd64.deb
+sudo apt install ./libsekka_<version>-1.ubuntu26.04_amd64.deb
 ```
 
 ```sh

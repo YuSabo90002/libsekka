@@ -11,8 +11,12 @@
 # without extra configuration) and packages it with packaging/nfpm.yaml. It writes exactly
 # one file into <out-dir>:
 #
-#   libsekka_<version>-1~ubuntu26.04_amd64.deb   on Ubuntu 26.04
+#   libsekka_<version>-1.ubuntu26.04_amd64.deb   on Ubuntu 26.04
 #   libsekka-<version>-1.fc<NN>.x86_64.rpm       on Fedora <NN> (44 or 45)
+#
+# The release inside the .deb stays 1~ubuntu26.04 (the tilde keeps dpkg's version order),
+# but the file name uses a dot: GitHub replaces a tilde in a release asset name with a dot,
+# so a dotted name keeps the asset, SHA256SUMS and the documentation in agreement.
 #
 # <version> is the [package] version of Cargo.toml. The source tree is not written to: cargo
 # builds into a scratch directory.
@@ -136,17 +140,20 @@ install -Dm0644 LICENSE "$stage/usr/share/doc/libsekka/LICENSE"
 # (4) Package. nFPM reads the staged files relative to the staging root.
 mkdir -p "$out_dir"
 out_dir=$(cd "$out_dir" && pwd)
+if [ "$format" = deb ]; then
+  # nFPM's default name would carry the release's tilde; name the file explicitly instead.
+  package="$out_dir/libsekka_${version}-${release/\~/.}_amd64.deb"
+  target="$package"
+else
+  package="$out_dir/libsekka-${version}-${release}.x86_64.rpm"
+  target="$out_dir/"
+fi
 (
   cd "$stage"
   SEKKA_VERSION="$version" SEKKA_RELEASE="$release" \
-    nfpm package --config "$src_dir/packaging/nfpm.yaml" --packager "$format" --target "$out_dir/"
+    nfpm package --config "$src_dir/packaging/nfpm.yaml" --packager "$format" --target "$target"
 )
 
-if [ "$format" = deb ]; then
-  package="$out_dir/libsekka_${version}-${release}_amd64.deb"
-else
-  package="$out_dir/libsekka-${version}-${release}.x86_64.rpm"
-fi
 if [ ! -f "$package" ]; then
   echo "build-packages.sh: expected package $package was not written" >&2
   exit 1

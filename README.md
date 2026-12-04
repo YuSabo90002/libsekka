@@ -116,7 +116,7 @@ nix.settings.trusted-public-keys = [ "<https://sekka.cachix.org に出ている�
 
 | ディストリ | パッケージ |
 |---|---|
-| Ubuntu 26.04 LTS | `libsekka_<版>-1~ubuntu26.04_amd64.deb` |
+| Ubuntu 26.04 LTS | `libsekka_<版>-1.ubuntu26.04_amd64.deb` |
 | Fedora 44 | `libsekka-<版>-1.fc44.x86_64.rpm` |
 | Fedora 45 | `libsekka-<版>-1.fc45.x86_64.rpm` |
 
@@ -131,7 +131,7 @@ sha256sum -c --ignore-missing SHA256SUMS
 確かめたら入れる（Fedora 45 では `fc44` を `fc45` に読み替える）。
 
 ```sh
-sudo apt install ./libsekka_<版>-1~ubuntu26.04_amd64.deb
+sudo apt install ./libsekka_<版>-1.ubuntu26.04_amd64.deb
 ```
 
 ```sh
