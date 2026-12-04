@@ -812,9 +812,35 @@ mod tests {
         assert_eq!(line, "かんじ\t幹事\t3");
     }
 
+    /// Opens the raw sled database at `path`, waiting the same bounded time as
+    /// `UserDict::open` for a lock that the previous handle has not let go of yet
+    ///
+    /// sled can keep the file lock for a short while after a `Db` is dropped, so a
+    /// raw reopen right after a close can fail with `could not acquire lock`. The
+    /// library's waiting open is private, so this test helper applies the same
+    /// rule (retry only that error, at most one second in total) to the raw open.
+    fn open_raw(path: &Path) -> sled::Db {
+        let started = std::time::Instant::now();
+        let mut interval = std::time::Duration::from_millis(5);
+        loop {
+            match sled::open(path) {
+                Ok(db) => return db,
+                Err(sled::Error::Io(io))
+                    if io.to_string().starts_with("could not acquire lock on")
+                        && io.to_string().contains("WouldBlock")
+                        && started.elapsed() < std::time::Duration::from_secs(1) =>
+                {
+                    std::thread::sleep(interval);
+                    interval = (interval * 2).min(std::time::Duration::from_millis(50));
+                }
+                Err(err) => panic!("failed to open the raw sled database: {err}"),
+            }
+        }
+    }
+
     /// Every raw `(key, value)` pair of the sled database at `path`, in key order.
     fn raw_snapshot(path: &Path) -> Vec<(Vec<u8>, Vec<u8>)> {
-        let db = sled::open(path).expect("failed to open the raw sled database");
+        let db = open_raw(path);
         db.iter()
             .map(|pair| {
                 let (key, value) = pair.expect("failed to read a raw pair");
@@ -826,7 +852,7 @@ mod tests {
     /// Writes a v1.3-shaped user dictionary (`word, annotation, frequency`) directly
     /// with sled, the way v1.3 left it on disk: かんじ [漢字 f=1, 幹事 f=5], かんj [感 f=2].
     fn write_v13_user_dict(path: &Path) {
-        let db = sled::open(path).expect("failed to create the raw sled database");
+        let db = open_raw(path);
         db.insert(
             "かんじ".as_bytes(),
             r#"[{"word":"漢字","annotation":null,"frequency":1},{"word":"幹事","annotation":null,"frequency":5}]"#

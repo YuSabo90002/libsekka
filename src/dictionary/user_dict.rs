@@ -16,6 +16,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -151,6 +152,66 @@ pub struct UserDict {
     read_only: bool,
 }
 
+/// The longest total time `open_sled_waiting_for_lock` keeps retrying while
+/// another handle still holds the database's file lock.
+const LOCK_WAIT_LIMIT: Duration = Duration::from_secs(1);
+
+/// The first pause between two attempts; each later pause doubles, up to
+/// `LOCK_RETRY_MAX_INTERVAL`.
+const LOCK_RETRY_FIRST_INTERVAL: Duration = Duration::from_millis(5);
+
+/// The longest single pause between two attempts.
+const LOCK_RETRY_MAX_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Opens the sled database at `path`, waiting a bounded time for its file lock
+///
+/// sled takes a non-blocking exclusive lock on the database file and fails at
+/// once when another handle holds it. The lock is released only when the last
+/// reference to that file goes away, and sled's I/O thread pool can keep one
+/// for a short while after `Db` is dropped, so closing a dictionary and opening
+/// it again right away (fcitx5-sekka does this when the settings are saved) can
+/// see the lock still held. Only that failure is retried, with short growing
+/// pauses, for at most `LOCK_WAIT_LIMIT` in total; after that the last error
+/// is returned. Any other error is returned at once, and an open whose lock is
+/// free returns on the first attempt without waiting. The lock itself stays
+/// exclusive: two handles never hold the same database at the same time.
+fn open_sled_waiting_for_lock(path: &Path) -> Result<sled::Db, sled::Error> {
+    let started = Instant::now();
+    let mut interval = LOCK_RETRY_FIRST_INTERVAL;
+    loop {
+        match sled::open(path) {
+            Ok(db) => return Ok(db),
+            Err(err) if is_lock_contention(&err) => {
+                let elapsed = started.elapsed();
+                if elapsed >= LOCK_WAIT_LIMIT {
+                    return Err(err);
+                }
+                std::thread::sleep(interval.min(LOCK_WAIT_LIMIT - elapsed));
+                interval = (interval * 2).min(LOCK_RETRY_MAX_INTERVAL);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// True only for sled's "the file lock is held by someone else" error
+///
+/// sled 0.34 reports a failed `try_lock_exclusive` as an `Error::Io` of kind
+/// `Other` whose message starts with `could not acquire lock on` and embeds
+/// the underlying error's `Debug` form, which names `WouldBlock` when the lock
+/// is merely held. Both must be present, so a lock failure for another reason
+/// (or a differently worded error in a later sled) is not mistaken for
+/// contention and is returned without waiting.
+fn is_lock_contention(err: &sled::Error) -> bool {
+    match err {
+        sled::Error::Io(io) => {
+            let message = io.to_string();
+            message.starts_with("could not acquire lock on") && message.contains("WouldBlock")
+        }
+        _ => false,
+    }
+}
+
 impl UserDict {
     /// Opens the user dictionary at the given path, migrating v1.3 values once
     ///
@@ -197,7 +258,7 @@ impl UserDict {
     /// Claude's Discretion).
     pub fn open_with(path: impl AsRef<Path>, migrate: bool) -> Result<Self, DictError> {
         let path = path.as_ref().to_path_buf();
-        let db = sled::open(&path)?;
+        let db = open_sled_waiting_for_lock(&path)?;
 
         let mut roman_index = MemoryRomanIndex::new();
         let mut symspell_index = MemorySymSpellIndex::new();
@@ -1255,7 +1316,7 @@ mod tests {
 
     /// Every raw `(key, value)` pair of the dictionary at `path`, in key order.
     fn raw_snapshot(path: &Path) -> Vec<(Vec<u8>, Vec<u8>)> {
-        let db = sled::open(path).expect("failed to open the raw sled database");
+        let db = open_sled_waiting_for_lock(path).expect("failed to open the raw sled database");
         db.iter()
             .map(|pair| {
                 let (key, value) = pair.expect("failed to read a raw pair");
@@ -1521,5 +1582,129 @@ mod tests {
 
             println!("open_scan n={n} migrate_ms={migrate_ms} rescan_ms={rescan_ms}");
         }
+    }
+
+    // === Waiting for sled's file lock at open ===
+
+    /// Regression (lock contention 1): another handle holds the lock and lets it
+    /// go about 200 ms later; `UserDict::open` keeps retrying and succeeds. The
+    /// holder is alive when `open` starts, so the first attempt always fails and
+    /// the open can only succeed by waiting. The lock stays exclusive: while the
+    /// dictionary is open, a second raw open still reports contention.
+    #[test]
+    fn open_waits_for_a_lock_that_another_handle_releases_soon() {
+        let tmp = tempfile::tempdir().expect("failed to create a temporary directory");
+        let path = tmp.path().join("locked_user_dict");
+        let holder = sled::open(&path).expect("failed to open the holding handle");
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let releaser = std::thread::spawn(move || {
+            held_tx.send(()).expect("failed to signal");
+            std::thread::sleep(Duration::from_millis(200));
+            drop(holder);
+        });
+        held_rx.recv().expect("the releaser never started");
+
+        let started = Instant::now();
+        let dict = match UserDict::open(&path) {
+            Ok(dict) => dict,
+            Err(err) => panic!("open should succeed once the lock is released: {err}"),
+        };
+        let waited = started.elapsed();
+        releaser.join().expect("failed to join the releaser");
+        assert!(
+            waited >= Duration::from_millis(150),
+            "the lock was held for about 200 ms, so open must have waited: {waited:?}"
+        );
+
+        match sled::open(&path) {
+            Ok(_) => panic!("two handles must never hold the same dictionary at once"),
+            Err(err) => assert!(
+                is_lock_contention(&err),
+                "a second open must still see the exclusive lock: {err}"
+            ),
+        }
+        drop(dict);
+    }
+
+    /// Regression (lock contention 2): a lock that is never released makes
+    /// `open` give up after `LOCK_WAIT_LIMIT` with the lock error as
+    /// `DictError::BackendError`, without overshooting the limit by much.
+    #[test]
+    fn open_gives_up_after_the_wait_limit_when_the_lock_is_kept() {
+        let tmp = tempfile::tempdir().expect("failed to create a temporary directory");
+        let path = tmp.path().join("locked_user_dict");
+        let holder = sled::open(&path).expect("failed to open the holding handle");
+
+        let started = Instant::now();
+        let result = UserDict::open(&path);
+        let waited = started.elapsed();
+        match result {
+            Err(DictError::BackendError(err)) => assert!(
+                is_lock_contention(&err),
+                "the returned error must be the lock error: {err}"
+            ),
+            Err(err) => panic!("expected BackendError, got {err}"),
+            Ok(_) => panic!("open must fail while the lock is held"),
+        }
+        assert!(
+            waited >= LOCK_WAIT_LIMIT,
+            "open must keep trying for the whole limit: {waited:?}"
+        );
+        assert!(
+            waited < Duration::from_secs(3),
+            "open must not wait far past the limit: {waited:?}"
+        );
+        drop(holder);
+    }
+
+    /// Regression (lock contention 3): an error that is not lock contention -
+    /// here the path lies under a regular file - is returned at once as
+    /// `DictError::BackendError`, without waiting for the limit.
+    #[test]
+    fn open_returns_a_non_lock_error_without_waiting() {
+        let tmp = tempfile::tempdir().expect("failed to create a temporary directory");
+        let file = tmp.path().join("a_regular_file");
+        std::fs::write(&file, b"not a directory").expect("failed to write the file");
+        let path = file.join("user_dict");
+
+        let started = Instant::now();
+        let result = UserDict::open(&path);
+        let waited = started.elapsed();
+        match result {
+            Err(DictError::BackendError(err)) => assert!(
+                !is_lock_contention(&err),
+                "this error is not lock contention: {err}"
+            ),
+            Err(err) => panic!("expected BackendError, got {err}"),
+            Ok(_) => panic!("a path under a regular file cannot be opened"),
+        }
+        assert!(
+            waited < LOCK_WAIT_LIMIT / 2,
+            "a non-lock error must not wait: {waited:?}"
+        );
+    }
+
+    /// `is_lock_contention` accepts sled's real "lock held" error and nothing
+    /// else: not other I/O errors, not a lock failure for another reason, and
+    /// not other sled errors.
+    #[test]
+    fn is_lock_contention_recognises_only_a_held_lock() {
+        let tmp = tempfile::tempdir().expect("failed to create a temporary directory");
+        let path = tmp.path().join("locked_user_dict");
+        let holder = sled::open(&path).expect("failed to open the holding handle");
+        let real = sled::open(&path).expect_err("a second open must fail while the lock is held");
+        assert!(is_lock_contention(&real), "{real}");
+        drop(holder);
+
+        let other_io = sled::Error::Io(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert!(!is_lock_contention(&other_io));
+        let other_lock_failure = sled::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "could not acquire lock on \"db\": Os { code: 37, kind: Uncategorized }",
+        ));
+        assert!(!is_lock_contention(&other_lock_failure));
+        let unsupported = sled::Error::Unsupported("x".to_string());
+        assert!(!is_lock_contention(&unsupported));
     }
 }
