@@ -404,6 +404,25 @@ fn dispatch_input(
         return if ctx.backspace() { 1 } else { 0 };
     }
 
+    // M021: the hint key on the staged first candidate, with a body that can
+    // take a hint, puts the romaji of that Ctrl-J back with the key appended
+    // instead of committing the candidate (judged before the D-12 flush, like
+    // BackSpace). Anywhere else the key keeps its existing handling below.
+    if !ctrl
+        && !other
+        && is_printable_ascii(keysym)
+        && ctx.begin_hint_after_conversion(keysym as u8 as char)
+    {
+        return 1;
+    }
+
+    // M021: Esc and Ctrl-G while such a hint is typed put back the staged
+    // candidate shown before the hint key; nothing is committed or forwarded.
+    let cancel_key = (!ctrl && keysym == 0xFF1B) || (ctrl && ctrl_letter(keysym, b'g'));
+    if !other && cancel_key && ctx.cancel_hint() {
+        return 1;
+    }
+
     // The single flush point of D-12, for every key other than BackSpace: commit
     // any unsent staged candidate exactly once, here (following the Anti-Patterns
     // entry "flushing in several places" in RESEARCH.md, this happens once per
@@ -512,6 +531,15 @@ fn route_key(
         if handle_selecting_key(ctx, forward_key, keysym, modifiers) {
             return 1;
         }
+        // M021: the hint key closes the window and puts the romaji of the
+        // Ctrl-J back with the key appended, without confirming the selected
+        // candidate (see `SekkaContext::begin_hint_after_conversion`).
+        if (modifiers & (MOD_CTRL | MOD_ALT | MOD_SUPER)) == 0
+            && is_printable_ascii(keysym)
+            && ctx.begin_hint_after_conversion(keysym as u8 as char)
+        {
+            return 1;
+        }
         // Other key (D-09): confirm with the selected candidate, then
         // reprocess the same key as the Input state (with an empty buffer). A
         // character key starts new romaji input; a printable key is appended
@@ -608,7 +636,9 @@ fn registration_cursor_key(keysym: u32) -> Option<Option<RegistrationCursorMove>
 ///    innermost step's own candidate window is open, in which case they only
 ///    close that window (routed through `route_key` so `handle_selecting_key`'s
 ///    own Esc/Ctrl-G entries handle it, D-09), leaving the registration
-///    session itself in place. `q` is not a cancel key (M008): inside the
+///    session itself in place; likewise, while a hint typed after Ctrl-J is
+///    in progress there, they only put back that step's staged candidate
+///    (M021). `q` is not a cancel key (M008): inside the
 ///    candidate window it confirms the selected candidate and starts new
 ///    romaji input, like any other character.
 /// 3. BackSpace: routed to the inner step first via `route_key` exactly like
@@ -669,7 +699,11 @@ fn handle_registration_key(ctx: &mut SekkaContext, keysym: u32, modifiers: u32) 
     let esc = !ctrl && keysym == 0xFF1B;
     let ctrl_g = ctrl && ctrl_letter(keysym, b'g');
     if !other && (esc || ctrl_g) {
-        if ctx.active().state() == ConversionState::Selecting {
+        // M021: a hint typed after Ctrl-J in the innermost step goes back to
+        // that step's staged candidate, as outside registration.
+        if ctx.active().state() == ConversionState::Selecting
+            || ctx.active().is_typing_hint_after_conversion()
+        {
             let mut discarded_forward = false;
             route_key(
                 ctx.active_mut(),
@@ -7581,6 +7615,7 @@ mod tests {
             ("へいわ", words(&["平和"])),
             ("かんあつ", words(&["感圧", "缶圧"])),
             ("かんじ", words(&["漢字", "幹事"])),
+            ("にほんご", words(&["日本語"])),
         ]
     }
 
@@ -8386,6 +8421,384 @@ mod tests {
             assert_eq!(sekka_context_get_candidate_index(ctx), 2);
             assert_eq!(sekka_context_process_key_event(ctx, b'a' as u32, 0, 0), 1);
             assert_eq!(take_output(ctx), Some("字幕".to_string()));
+            free_handles(handles);
+        }
+    }
+
+    // === M021: a hint after Ctrl-J through the C ABI ===
+
+    const ESC: Ev = Ev::P(ESCAPE, 0);
+    const CTRL_G: Ev = Ev::P(b'G' as u32, CTRL);
+
+    /// The keys of `typed`, with `^` standing for the trigger (Ctrl-J)
+    fn hint_keys(typed: &str) -> Vec<Ev> {
+        typed
+            .chars()
+            .map(|c| if c == '^' { Ev::T } else { Ev::P(c as u32, 0) })
+            .collect()
+    }
+
+    /// Runs `events` on a fresh context of the hint dictionary (hint key `;`)
+    /// and returns what they produced with the candidate window then open, or
+    /// an empty list when it is closed. Nothing is committed afterwards.
+    unsafe fn hint_run(events: &[Ev]) -> (Outcome, Vec<String>) {
+        unsafe {
+            let handles = hint_context(SEMI, OFF, true);
+            let out = run_events(handles.ctx, events);
+            let window = if sekka_context_get_candidate_count(handles.ctx) > 0 {
+                window_candidates(handles.ctx)
+            } else {
+                Vec::new()
+            };
+            free_handles(handles);
+            (out, window)
+        }
+    }
+
+    /// The candidate window `typed` + Ctrl-J + Ctrl-J opens on a fresh context
+    unsafe fn hint_window_of(typed: &str) -> Vec<String> {
+        unsafe {
+            let mut events = hint_keys(typed);
+            events.extend([Ev::T, Ev::T]);
+            let (_, window) = hint_run(&events);
+            assert!(!window.is_empty(), "{}", typed);
+            window
+        }
+    }
+
+    #[test]
+    fn hint_after_conversion_from_the_staged_candidate_narrows_like_a_hint_before_it() {
+        // SC1, N1
+        unsafe {
+            let handles = hint_context(SEMI, OFF, true);
+            let ctx = handles.ctx;
+            let staged = run_events(ctx, &hint_keys("Kandou^"));
+            assert_eq!(staged.preedit, "感動");
+            let semi = run_events(ctx, &[Ev::P(SEMI, 0)]);
+            assert_eq!(semi.consumed, vec![1]);
+            assert_eq!(semi.forwarded, vec![0]);
+            assert_eq!(semi.output, "");
+            assert_eq!(semi.preedit, "Kandou;");
+            assert_eq!(sekka_context_get_candidate_count(ctx), 0);
+            let typed = run_events(ctx, &hint_keys("aida"));
+            assert_eq!(typed.output, "");
+            assert_eq!(typed.preedit, "Kandou;aida");
+            let narrowed = run_events(ctx, &[Ev::T]);
+            assert_eq!(narrowed.preedit, "間道");
+            assert_eq!(narrowed.output, "");
+            sekka_context_trigger(ctx);
+            assert_eq!(window_candidates(ctx), hint_window_of("Kandou;aida"));
+            let enter = run_events(ctx, &[ESC, Ev::P(RETURN, 0)]);
+            assert_eq!(enter.output, "間道");
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn hint_after_conversion_takes_any_hint_body_and_ignores_the_hint_case() {
+        // SC1, E1
+        unsafe {
+            for (typed, first) in [
+                ("Wa^;heiwa^", "和"),
+                ("Kandou^;Aida^", "間道"),
+                ("Kandou^;aida^", "間道"),
+            ] {
+                let (out, _) = hint_run(&hint_keys(typed));
+                assert_eq!(out.preedit, first, "{}", typed);
+                assert_eq!(out.output, "", "{}", typed);
+            }
+            let mut events = hint_keys("Kandou^;Aida^");
+            events.push(Ev::T);
+            assert_eq!(hint_run(&events).1, hint_window_of("Kandou;aida"));
+        }
+    }
+
+    #[test]
+    fn hint_after_conversion_keeps_the_held_slash() {
+        // SC1, E2
+        unsafe {
+            let handles = hint_context(SEMI, OFF, true);
+            let ctx = handles.ctx;
+            let mut events = hint_keys("Linux");
+            events.push(Ev::P(b'/' as u32, 0));
+            events.extend(hint_keys("Nihongo^"));
+            let converted = run_events(ctx, &events);
+            assert_eq!(converted.output, "Linux");
+            assert_eq!(converted.preedit, "日本語");
+            let semi = run_events(ctx, &[Ev::P(SEMI, 0)]);
+            assert_eq!(semi.output, "");
+            assert_eq!(semi.preedit, "/Nihongo;");
+            let back = run_events(ctx, &[ESC]);
+            assert_eq!(back.preedit, "日本語");
+            assert_eq!(back.output, "");
+            // An empty hint converts the body alone, the `/` still dropped.
+            let again = run_events(ctx, &[Ev::P(SEMI, 0), Ev::T]);
+            assert_eq!(again.preedit, "日本語");
+            assert_eq!(again.output, "");
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn hint_after_conversion_from_the_reselection_closes_the_window() {
+        // SC2, E3, E4, N2
+        unsafe {
+            // From the head of the window, after a page move, and with the
+            // second candidate selected.
+            let full = hint_window_of("Kandou");
+            assert!(full.len() > 7, "{:?}", full);
+            for moves in [vec![], vec![Ev::P(b'N' as u32, CTRL)], vec![]] {
+                let handles = hint_context(SEMI, OFF, true);
+                let ctx = handles.ctx;
+                run_events(ctx, &hint_keys("Kandou^^"));
+                run_events(ctx, &moves);
+                if moves.is_empty() {
+                    sekka_context_select_candidate(ctx, 1);
+                }
+                assert_ne!(preedit_string(ctx), "感動");
+                let semi = run_events(ctx, &[Ev::P(SEMI, 0)]);
+                assert_eq!(semi.consumed, vec![1]);
+                assert_eq!(semi.forwarded, vec![0]);
+                assert_eq!(semi.output, "");
+                assert_eq!(semi.preedit, "Kandou;");
+                assert_eq!(sekka_context_get_candidate_count(ctx), 0);
+                // `a` and `d` are labels in the window but romaji here.
+                let typed = run_events(ctx, &hint_keys("aida"));
+                assert_eq!(typed.output, "");
+                assert_eq!(typed.preedit, "Kandou;aida");
+                let narrowed = run_events(ctx, &[Ev::T]);
+                assert_eq!(narrowed.preedit, "間道");
+                assert_eq!(narrowed.output, "");
+                assert_eq!(sekka_context_get_candidate_count(ctx), 0);
+                free_handles(handles);
+            }
+        }
+    }
+
+    #[test]
+    fn hint_after_conversion_after_a_kind_switch_returns_to_the_romaji() {
+        // SC2, E3
+        unsafe {
+            for switch in *b"UIK" {
+                let mut events = hint_keys("Kandou^");
+                events.push(Ev::P(switch as u32, CTRL));
+                events.extend(hint_keys(";"));
+                let (semi, _) = hint_run(&events);
+                assert_eq!(semi.preedit, "Kandou;");
+                assert_eq!(semi.output, "");
+                events.extend(hint_keys("aida^"));
+                let (narrowed, _) = hint_run(&events);
+                assert_eq!(narrowed.preedit, "間道");
+                assert_eq!(narrowed.output, "");
+            }
+        }
+    }
+
+    #[test]
+    fn hint_after_conversion_esc_and_ctrl_g_go_back_to_the_display_before_the_hint_key() {
+        // SC3, E5, N3
+        unsafe {
+            for cancel in [ESC, CTRL_G] {
+                for (before, shown) in [
+                    ("Kandou^", "感動"),
+                    ("Kandou^^", "感動"),
+                    ("Kandou^", "カンドウ"),
+                ] {
+                    let mut events = hint_keys(before);
+                    if before == "Kandou^^" {
+                        events.push(Ev::P(b'N' as u32, CTRL));
+                    }
+                    if shown == "カンドウ" {
+                        events.push(Ev::P(b'K' as u32, CTRL));
+                    }
+                    events.extend(hint_keys(";ai"));
+                    events.push(cancel);
+                    let (out, window) = hint_run(&events);
+                    assert_eq!(out.preedit, shown, "{}", before);
+                    assert_eq!(out.output, "", "{}", before);
+                    assert_eq!(*out.consumed.last().unwrap(), 1, "{}", before);
+                    assert_eq!(*out.forwarded.last().unwrap(), 0, "{}", before);
+                    assert!(window.is_empty());
+
+                    // Back on the staged candidate, the next Esc acts as there:
+                    // it commits the candidate and forwards the key.
+                    events.push(ESC);
+                    let (after, _) = hint_run(&events);
+                    assert_eq!(after.output, shown, "{}", before);
+                    assert_eq!(after.preedit, "");
+                    assert_eq!(*after.forwarded.last().unwrap(), 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hint_after_conversion_backspace_deletes_one_character_at_a_time() {
+        // SC3, E6
+        unsafe {
+            let handles = hint_context(SEMI, OFF, true);
+            let ctx = handles.ctx;
+            run_events(ctx, &hint_keys("Kandou^;ai"));
+            for expected in ["Kandou;a", "Kandou;"] {
+                let out = run_events(ctx, &[Ev::P(BACKSPACE, 0)]);
+                assert_eq!(out.preedit, expected);
+                assert_eq!(out.output, "");
+            }
+            // With the hint key still there, Esc goes back.
+            assert_eq!(run_events(ctx, &[ESC]).preedit, "感動");
+            run_events(ctx, &hint_keys(";a"));
+            let out = run_events(ctx, &[Ev::P(BACKSPACE, 0), Ev::P(BACKSPACE, 0)]);
+            assert_eq!(out.preedit, "Kandou");
+            assert_eq!(out.output, "");
+            // The hint key is gone, and so is the way back: Esc commits the
+            // romaji as it is and forwards the key.
+            let esc = run_events(ctx, &[ESC]);
+            assert_eq!(esc.output, "Kandou");
+            assert_eq!(esc.forwarded, vec![1]);
+            assert_eq!(esc.preedit, "");
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn hint_after_conversion_that_keeps_nothing_gives_the_body_candidates() {
+        // SC4, E7, E8
+        unsafe {
+            let body = hint_window_of("Kandou");
+            for hint in [";heiwa", ";xyzq", ";", ";aid", ";ai;da"] {
+                let mut events = hint_keys("Kandou^");
+                events.extend(hint_keys(hint));
+                events.extend([Ev::T, Ev::T]);
+                let (out, window) = hint_run(&events);
+                assert_eq!(window, body, "{}", hint);
+                assert_eq!(out.preedit, "感動", "{}", hint);
+                assert_eq!(out.output, "", "{}", hint);
+            }
+        }
+    }
+
+    #[test]
+    fn hint_after_conversion_leaves_bodies_that_take_no_hint_and_sticky_shift_as_before() {
+        // SC4, N4
+        unsafe {
+            let run = |hint: u32, options, events: &[Ev]| {
+                let handles = hint_context(hint, options, true);
+                let out = run_events(handles.ctx, events);
+                free_handles(handles);
+                out
+            };
+            for body in ["kandou", "OkonaU", ">teki"] {
+                let mut events = hint_keys(body);
+                events.extend(hint_keys("^;aida^"));
+                events.push(Ev::P(RETURN, 0));
+                let on = run(SEMI, OFF, &events);
+                assert_eq!(on, run(0, OFF, &events), "{}", body);
+                // The `;` committed the converted word first, as before.
+                assert!(!on.output.is_empty(), "{}", body);
+                assert!(!on.output.starts_with(body), "{:?}", on);
+            }
+            let events = hint_keys("Kandou^;aida^");
+            let both = run(SEMI, STICKY, &events);
+            assert_eq!(both, run(0, STICKY, &events));
+            assert_ne!(both.preedit, "間道");
+        }
+    }
+
+    #[test]
+    fn hint_after_conversion_commits_the_display_before_the_hint_key_on_focus() {
+        // SC5, E9
+        unsafe {
+            for (before, shown) in [("Kandou^", "感動"), ("Kandou^^", "感動")] {
+                let handles = hint_context(SEMI, OFF, true);
+                let ctx = handles.ctx;
+                run_events(ctx, &hint_keys(before));
+                if before == "Kandou^^" {
+                    run_events(ctx, &[Ev::P(b'N' as u32, CTRL)]);
+                }
+                run_events(ctx, &hint_keys(";ai"));
+                sekka_context_finalize_for_reset(ctx);
+                assert_eq!(take_output(ctx).as_deref(), Some(shown));
+                assert_eq!(take_output(ctx), None);
+                sekka_context_reset(ctx);
+                assert_eq!(preedit_string(ctx), "");
+
+                // A real focus loss (reset alone) commits nothing.
+                run_events(ctx, &hint_keys("Kandou^;ai"));
+                sekka_context_reset(ctx);
+                assert_eq!(take_output(ctx), None);
+                assert_eq!(preedit_string(ctx), "");
+                free_handles(handles);
+            }
+        }
+    }
+
+    #[test]
+    fn hint_after_conversion_learns_and_registers_only_the_body_reading() {
+        // SC5, N5
+        unsafe {
+            let handles = hint_context(SEMI, OFF, true);
+            let ctx = handles.ctx;
+            let user = &(*handles.user_dict).dict;
+            run_events(ctx, &hint_keys("Kandou^;"));
+            // The staged candidate was neither committed nor learned.
+            assert!(user.lookup("かんどう").unwrap().is_empty());
+            let out = run_events(ctx, &hint_keys("aida^"));
+            assert_eq!(out.output, "");
+            let enter = run_events(ctx, &[Ev::P(RETURN, 0)]);
+            assert_eq!(enter.output, "間道");
+            let learned = user.lookup("かんどう").unwrap();
+            assert_eq!(learned[0].word, "間道", "{:?}", learned);
+            for reading in ["あいだ", "かんどうあいだ"] {
+                assert!(user.lookup(reading).unwrap().is_empty(), "{}", reading);
+            }
+
+            // Ctrl-R in the reselection of a hint after Ctrl-J.
+            run_events(ctx, &hint_keys("Kandou^;aida^^"));
+            assert_eq!(
+                sekka_context_process_key_event(ctx, b'R' as u32, CTRL, 0),
+                1
+            );
+            assert_eq!(reg_reading_string(ctx), "かんどう");
+            sekka_context_reset(ctx);
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn hint_after_conversion_shows_the_romaji_and_the_narrowed_guide() {
+        // SC5
+        unsafe {
+            let handles = hint_context(SEMI, OFF, true);
+            let ctx = handles.ctx;
+            let out = run_events(ctx, &hint_keys("Kandou^;aida"));
+            assert_eq!(out.preedit, "Kandou;aida");
+            let guide = sekka_context_get_guide(ctx);
+            assert_eq!(CStr::from_ptr(guide).to_str().unwrap(), "[間道]");
+            sekka_free_string(guide);
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn hint_after_conversion_works_in_the_innermost_registration_step() {
+        // SC1, SC3 inside word registration
+        unsafe {
+            let handles = hint_context(SEMI, OFF, true);
+            let ctx = handles.ctx;
+            run_events(ctx, &hint_keys("Kanji^"));
+            run_events(ctx, &[Ev::P(b'R' as u32, CTRL)]);
+            assert_eq!(sekka_context_is_registering(ctx), 1);
+            run_events(ctx, &hint_keys("Kandou^;ai"));
+            assert_eq!((&*ctx).ctx.active().get_preedit(), "Kandou;ai");
+            run_events(ctx, &[ESC]);
+            assert_eq!(sekka_context_is_registering(ctx), 1);
+            assert_eq!((&*ctx).ctx.active().get_preedit(), "感動");
+            run_events(ctx, &hint_keys(";aida^"));
+            assert_eq!(sekka_context_is_registering(ctx), 1);
+            assert_eq!((&*ctx).ctx.active().get_preedit(), "間道");
+            let enter = run_events(ctx, &[Ev::P(RETURN, 0)]);
+            assert_eq!(sekka_context_is_registering(ctx), 0);
+            assert_eq!(enter.output, "間道");
             free_handles(handles);
         }
     }

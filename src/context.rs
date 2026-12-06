@@ -310,6 +310,22 @@ struct LastCommit {
     unnarrowed: Option<Vec<Candidate>>,
 }
 
+/// What a hint key typed after Ctrl-J returns to (M021)
+///
+/// A hint key pressed on the staged first candidate or in the reselection puts
+/// the romaji of that Ctrl-J back into the buffer with the key appended, and
+/// keeps the staged candidate here so that Esc and Ctrl-G can put it back.
+struct HintReturn {
+    /// The staged candidate shown before the hint key, exactly as it was (a
+    /// kind switch by Ctrl-U/Ctrl-I/Ctrl-K included; the reselection's own
+    /// selection is not, as with `cancel`).
+    staged: LastCommit,
+    /// The byte length of the romaji before the hint key. Once BackSpace
+    /// shortens the buffer to this length the hint key is gone, and so is the
+    /// way back.
+    typed_len: usize,
+}
+
 /// A candidate list built for one conversion (`SekkaContext::build_conversion`)
 struct BuiltConversion {
     /// The candidates, narrowed by the hint when one applied
@@ -362,6 +378,10 @@ pub struct SekkaContext {
     /// The keys that pick a candidate on the shown page of the candidate window
     /// (M013), in label order. Their number is the page size. Never empty.
     selection_keys: Vec<char>,
+    /// The staged candidate a hint typed after Ctrl-J returns to (M021), `Some`
+    /// only while that hint is being typed (the romaji buffer then holds the
+    /// romaji of that Ctrl-J, the hint key and what follows it).
+    hint_return: Option<HintReturn>,
 }
 
 /// D-169 — only okuri-nashi `CaseBased` / all-lowercase `HiraganaConvertible`
@@ -482,6 +502,7 @@ impl SekkaContext {
             guide_deadline: None,
             hint_key: None,
             selection_keys: DEFAULT_SELECTION_KEYS.chars().collect(),
+            hint_return: None,
         }
     }
 
@@ -548,6 +569,75 @@ impl SekkaContext {
             .strip_prefix('/')
             .unwrap_or(&self.romaji_buffer);
         typed.contains(ch) || hint::is_hint_body(typed)
+    }
+
+    /// Starts a hint after Ctrl-J when `ch` is the hint key (M021)
+    ///
+    /// On the staged first candidate or in the reselection, when `ch` is the
+    /// hint key and the romaji of that Ctrl-J can take a hint
+    /// (`hint::takes_hint_after_conversion`), the staged candidate is neither
+    /// committed nor learned: the candidate window closes, the romaji of that
+    /// Ctrl-J (a held `/` included) goes back into the buffer with `ch`
+    /// appended, and the staged candidate is kept for `cancel_hint`. From there
+    /// on it is ordinary romaji input, so the next Ctrl-J narrows as a hint
+    /// typed before converting does.
+    ///
+    /// # Returns
+    /// true when the hint was started; false (nothing changes) otherwise, and
+    /// the key keeps its existing handling
+    pub fn begin_hint_after_conversion(&mut self, ch: char) -> bool {
+        if self.hint_key != Some(ch) || self.registration.is_some() {
+            return false;
+        }
+        let takes_hint = self
+            .last_commit
+            .as_ref()
+            .is_some_and(|last| hint::takes_hint_after_conversion(&last.raw_romaji, ch));
+        if !takes_hint {
+            return false;
+        }
+        let Some(staged) = self.last_commit.take() else {
+            return false;
+        };
+        self.state = ConversionState::Input;
+        self.candidates.clear();
+        self.candidate_index = -1;
+        self.romaji_buffer = staged.raw_romaji.clone();
+        self.romaji_buffer.push(ch);
+        self.preedit = self.romaji_buffer.clone();
+        self.hint_return = Some(HintReturn {
+            typed_len: staged.raw_romaji.len(),
+            staged,
+        });
+        true
+    }
+
+    /// Whether a hint started after Ctrl-J is being typed (M021)
+    pub fn is_typing_hint_after_conversion(&self) -> bool {
+        self.hint_return.is_some()
+    }
+
+    /// Puts back the staged candidate shown before a hint typed after Ctrl-J
+    /// (Esc and Ctrl-G, M021)
+    ///
+    /// The romaji typed since is dropped, nothing is committed and nothing is
+    /// learned. What comes back is the staged first candidate itself, so the
+    /// next Esc acts as it does there.
+    ///
+    /// # Returns
+    /// true when a hint was being typed and the candidate was put back; false
+    /// (nothing changes) otherwise
+    pub fn cancel_hint(&mut self) -> bool {
+        if self.state != ConversionState::Input {
+            return false;
+        }
+        let Some(back) = self.hint_return.take() else {
+            return false;
+        };
+        self.romaji_buffer.clear();
+        self.preedit = back.staged.text.clone();
+        self.last_commit = Some(back.staged);
+        true
     }
 
     /// Processes key input
@@ -619,6 +709,7 @@ impl SekkaContext {
         let text = std::mem::take(&mut self.romaji_buffer);
         self.committed_output = Some(text);
         self.preedit.clear();
+        self.hint_return = None;
         true
     }
 
@@ -741,6 +832,15 @@ impl SekkaContext {
         }
         self.romaji_buffer.pop();
         self.preedit = self.romaji_buffer.clone();
+        // M021: deleting the hint key of a hint typed after Ctrl-J drops the way
+        // back to the staged candidate; from here on it is plain romaji.
+        if self
+            .hint_return
+            .as_ref()
+            .is_some_and(|back| self.romaji_buffer.len() <= back.typed_len)
+        {
+            self.hint_return = None;
+        }
         true
     }
 
@@ -826,6 +926,7 @@ impl SekkaContext {
         self.committed_output = None;
         // D-06: a focus change, an input method switch or a reset invalidates the last commit.
         self.last_commit = None;
+        self.hint_return = None;
         // The whole nested registration session (and any dictionary Arcs it
         // holds) is dropped here, laying the groundwork for D-180 (a later
         // plan handles what happens to a registration session on focus loss).
@@ -1032,6 +1133,7 @@ impl SekkaContext {
     /// does not go through `flush_last_commit` - that path commits and learns.
     fn discard_staged(&mut self) {
         self.last_commit = None;
+        self.hint_return = None;
         self.state = ConversionState::Input;
         self.candidates.clear();
         self.candidate_index = -1;
@@ -1048,7 +1150,8 @@ impl SekkaContext {
     /// every step - nested or not - is discarded: the word being assembled
     /// and the candidate staged before Ctrl-R are neither committed nor
     /// registered, and nothing is learned. Outside registration this is
-    /// `finalize_staged` unchanged (D-15). A real focus loss (D-14/D-180)
+    /// `finalize_staged` (D-15), after a hint typed after Ctrl-J has put back
+    /// the candidate shown before its hint key (M021). A real focus loss (D-14/D-180)
     /// never calls this - `reset()` runs instead, which discards the
     /// registration session the same way but commits nothing at all.
     pub fn finalize_for_reset(&mut self) {
@@ -1057,7 +1160,12 @@ impl SekkaContext {
                 self.discard_staged();
                 self.committed_output = Some(session.reading);
             }
-            None => self.finalize_staged(),
+            None => {
+                // M021: a hint typed after Ctrl-J commits the candidate shown
+                // before the hint key.
+                self.cancel_hint();
+                self.finalize_staged();
+            }
         }
     }
 
@@ -1718,6 +1826,10 @@ impl SekkaContext {
         if self.romaji_buffer == "/" {
             return true;
         }
+
+        // M021: converting ends a hint typed after Ctrl-J; Esc on what this
+        // stages acts as on any staged candidate.
+        self.hint_return = None;
 
         // D-221 (Phase 15): drop exactly one held `/` before building the candidates,
         // so the candidates, the reading used for registration and learning never

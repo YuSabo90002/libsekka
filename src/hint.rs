@@ -37,6 +37,18 @@ pub fn is_hint_body(body: &str) -> bool {
         && !romaji_to_kana(body).is_ascii()
 }
 
+/// Whether the romaji a word was converted from can take a hint after Ctrl-J
+/// (M021)
+///
+/// A held `/` is dropped, and when `raw_romaji` already has a hint key only the
+/// part before it counts, so this is the body a hint would apply to after
+/// `key` is appended.
+pub fn takes_hint_after_conversion(raw_romaji: &str, key: char) -> bool {
+    let typed = raw_romaji.strip_prefix('/').unwrap_or(raw_romaji);
+    let body = split_hint(typed, key).map_or(typed, |(body, _)| body);
+    is_hint_body(body)
+}
+
 /// The kana reading of a hint, which ignores the case of the romaji
 pub fn hint_reading(hint: &str) -> String {
     romaji_to_kana(&hint.to_ascii_lowercase())
@@ -96,6 +108,19 @@ mod tests {
         assert!(!is_hint_body("12"));
         assert!(!is_hint_body("K"));
         assert!(!is_hint_body(""));
+    }
+
+    #[test]
+    fn the_romaji_of_a_conversion_takes_a_hint_after_it_only_with_a_hint_body() {
+        assert!(takes_hint_after_conversion("Kandou", ';'));
+        assert!(takes_hint_after_conversion("/Nihongo", ';'));
+        assert!(takes_hint_after_conversion("Kandou;aida", ';'));
+        assert!(!takes_hint_after_conversion("kandou", ';'));
+        assert!(!takes_hint_after_conversion("OkonaU", ';'));
+        assert!(!takes_hint_after_conversion(">teki", ';'));
+        assert!(!takes_hint_after_conversion("12", ';'));
+        assert!(!takes_hint_after_conversion("kandou;aida", ';'));
+        assert!(!takes_hint_after_conversion("/", ';'));
     }
 
     #[test]
