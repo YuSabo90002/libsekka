@@ -202,14 +202,35 @@ fn open_sled_waiting_for_lock(path: &Path) -> Result<sled::Db, sled::Error> {
 /// is merely held. Both must be present, so a lock failure for another reason
 /// (or a differently worded error in a later sled) is not mistaken for
 /// contention and is returned without waiting.
+///
+/// On Windows the lock is taken with `LockFileEx`, which fails with
+/// `ERROR_LOCK_VIOLATION` (OS error 33) instead of `WouldBlock` when the lock
+/// is held, so there the embedded `Debug` form `Os { code: 33, ...` counts as
+/// contention too. Other platforms do not treat code 33 as contention.
 fn is_lock_contention(err: &sled::Error) -> bool {
     match err {
-        sled::Error::Io(io) => {
-            let message = io.to_string();
-            message.starts_with("could not acquire lock on") && message.contains("WouldBlock")
-        }
+        sled::Error::Io(io) => is_lock_contention_message(&io.to_string()),
         _ => false,
     }
+}
+
+/// The message test behind `is_lock_contention`, on the `Display` form of
+/// sled's I/O error.
+fn is_lock_contention_message(message: &str) -> bool {
+    if !message.starts_with("could not acquire lock on") {
+        return false;
+    }
+    if message.contains("WouldBlock") {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_LOCK_VIOLATION, as `LockFileEx` reports a lock held elsewhere.
+        if message.contains("Os { code: 33,") {
+            return true;
+        }
+    }
+    false
 }
 
 impl UserDict {
@@ -1706,5 +1727,29 @@ mod tests {
         assert!(!is_lock_contention(&other_lock_failure));
         let unsupported = sled::Error::Unsupported("x".to_string());
         assert!(!is_lock_contention(&unsupported));
+    }
+
+    /// On Windows, sled's lock error embeds `ERROR_LOCK_VIOLATION` (OS error
+    /// 33) from `LockFileEx` rather than `WouldBlock`; `is_lock_contention`
+    /// accepts that form, and still only with sled's lock prefix.
+    #[cfg(windows)]
+    #[test]
+    fn is_lock_contention_accepts_the_windows_lock_violation() {
+        let violation = sled::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "could not acquire lock on \"db\": Os { code: 33, kind: Uncategorized, message: \"The process cannot access the file because another process has locked a portion of the file.\" }",
+        ));
+        assert!(is_lock_contention(&violation), "{violation}");
+
+        let without_prefix = sled::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "Os { code: 33, kind: Uncategorized, message: \"locked\" }",
+        ));
+        assert!(!is_lock_contention(&without_prefix));
+        let other_code = sled::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "could not acquire lock on \"db\": Os { code: 5, kind: PermissionDenied, message: \"Access is denied.\" }",
+        ));
+        assert!(!is_lock_contention(&other_code));
     }
 }

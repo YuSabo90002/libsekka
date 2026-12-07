@@ -826,8 +826,7 @@ mod tests {
             match sled::open(path) {
                 Ok(db) => return db,
                 Err(sled::Error::Io(io))
-                    if io.to_string().starts_with("could not acquire lock on")
-                        && io.to_string().contains("WouldBlock")
+                    if is_lock_contention_message(&io.to_string())
                         && started.elapsed() < std::time::Duration::from_secs(1) =>
                 {
                     std::thread::sleep(interval);
@@ -836,6 +835,25 @@ mod tests {
                 Err(err) => panic!("failed to open the raw sled database: {err}"),
             }
         }
+    }
+
+    /// The same rule as the library's private `is_lock_contention`: sled's lock
+    /// prefix plus `WouldBlock`, or on Windows `ERROR_LOCK_VIOLATION` (OS error
+    /// 33) from `LockFileEx`.
+    fn is_lock_contention_message(message: &str) -> bool {
+        if !message.starts_with("could not acquire lock on") {
+            return false;
+        }
+        if message.contains("WouldBlock") {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            if message.contains("Os { code: 33,") {
+                return true;
+            }
+        }
+        false
     }
 
     /// Every raw `(key, value)` pair of the sled database at `path`, in key order.
