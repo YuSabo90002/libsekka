@@ -23,7 +23,7 @@ The packages are not signed and are not served from a package repository, so upd
 sha256sum -c --ignore-missing SHA256SUMS
 ```
 
-To use Sekka with fcitx5, install the fcitx5-sekka package of the same release from the fcitx5-sekka Releases as well; it depends on this package.
+To use Sekka with fcitx5, also install, from the fcitx5-sekka Releases, an fcitx5-sekka package that requires this version of libsekka. An fcitx5-sekka package depends on the version of libsekka it requires, or a later version within the same minor version (for example, an fcitx5-sekka that requires libsekka 0.13.0 accepts libsekka 0.13.0 or later and earlier than 0.14). The version numbers of libsekka and fcitx5-sekka are separate and do not always match; apt and dnf refuse a combination outside the required range. A newer libsekka within the same minor version (a patch version) can replace an installed libsekka alone.
 
 ## Releases without a package
 
