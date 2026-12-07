@@ -278,6 +278,7 @@ fn substitute_sharp_markers(word: &str, num_runs: &[String]) -> Option<String> {
 /// Updated on every staging by Ctrl-J (`convert_and_stage`) and on every confirmation
 /// during reselection (`confirm`). It has not been sent to the application yet and
 /// only reaches `committed_output` once `flush_last_commit` is called (D-10/D-12).
+#[derive(Clone)]
 struct LastCommit {
     /// The string placed in the preedit in the commit display state.
     text: String,
@@ -315,6 +316,7 @@ struct LastCommit {
 /// A hint key pressed on the staged first candidate or in the reselection puts
 /// the romaji of that Ctrl-J back into the buffer with the key appended, and
 /// keeps the staged candidate here so that Esc and Ctrl-G can put it back.
+#[derive(Clone)]
 struct HintReturn {
     /// The staged candidate shown before the hint key, exactly as it was (a
     /// kind switch by Ctrl-U/Ctrl-I/Ctrl-K included; the reselection's own
@@ -478,6 +480,53 @@ pub enum RegistrationCursorMove {
     Home,
     /// To the end of the word (End)
     End,
+}
+
+/// A dictionary seen through a context forked for a query
+/// (`SekkaContext::fork_without_learning`)
+///
+/// Every read passes through to the shared dictionary; `record_selection` and
+/// `save` do nothing, so running keys on the fork never learns and never
+/// writes the user dictionary.
+struct NoLearningDictionary {
+    inner: Arc<dyn Dictionary>,
+}
+
+impl Dictionary for NoLearningDictionary {
+    fn lookup(&self, reading: &str) -> Result<Vec<crate::dictionary::DictEntry>, DictError> {
+        self.inner.lookup(reading)
+    }
+
+    fn prefix_search(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<(String, Vec<crate::dictionary::DictEntry>)>, DictError> {
+        self.inner.prefix_search(prefix)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        self.inner.path()
+    }
+
+    fn mode(&self) -> DictionaryMode {
+        self.inner.mode()
+    }
+
+    fn record_selection(&self, _reading: &str, _word: &str) -> Result<(), DictError> {
+        Ok(())
+    }
+
+    fn save(&self) -> Result<(), DictError> {
+        Ok(())
+    }
+
+    fn roman_bucket(&self, roman_prefix: &str) -> Result<Vec<RomanKey>, DictError> {
+        self.inner.roman_bucket(roman_prefix)
+    }
+
+    fn symspell_bucket(&self, variant: &str) -> Result<Vec<String>, DictError> {
+        self.inner.symspell_bucket(variant)
+    }
 }
 
 impl Default for SekkaContext {
@@ -1442,6 +1491,51 @@ impl SekkaContext {
         let built = self.build_conversion(typed);
         let first = built.candidates.first()?;
         Some(format!("[{}]", first.display))
+    }
+
+    /// A copy of this context for answering "what would this key do" without
+    /// doing it (the key query of the C ABI)
+    ///
+    /// Everything is copied: the romaji, the preedit, the candidates, the staged
+    /// candidate, the committed output not yet taken, the guide window, the
+    /// hint and selection keys and every word-registration step. The dictionaries
+    /// are shared for reading only (`NoLearningDictionary`), so a key run on the
+    /// copy commits and learns only inside the copy: the user dictionary is
+    /// never written, and this context does not change.
+    // The dictionary list is `Vec<Arc<dyn Dictionary>>`, whose trait objects are
+    // not `Send`/`Sync` either; the wrapper only joins that existing list.
+    #[allow(clippy::arc_with_non_send_sync)]
+    pub(crate) fn fork_without_learning(&self) -> SekkaContext {
+        SekkaContext {
+            romaji_buffer: self.romaji_buffer.clone(),
+            preedit: self.preedit.clone(),
+            state: self.state,
+            candidates: self.candidates.clone(),
+            candidate_index: self.candidate_index,
+            dictionaries: self
+                .dictionaries
+                .iter()
+                .map(|dict| {
+                    Arc::new(NoLearningDictionary {
+                        inner: Arc::clone(dict),
+                    }) as Arc<dyn Dictionary>
+                })
+                .collect(),
+            committed_output: self.committed_output.clone(),
+            last_commit: self.last_commit.clone(),
+            registration: self.registration.as_ref().map(|session| {
+                Box::new(RegistrationSession {
+                    reading: session.reading.clone(),
+                    inner: session.inner.fork_without_learning(),
+                    draft: session.draft.clone(),
+                    cursor: session.cursor,
+                })
+            }),
+            guide_deadline: self.guide_deadline,
+            hint_key: self.hint_key,
+            selection_keys: self.selection_keys.clone(),
+            hint_return: self.hint_return.clone(),
+        }
     }
 
     /// Adds a dictionary

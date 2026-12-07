@@ -23,6 +23,7 @@ use crate::context::{ConversionState, RegistrationCursorMove, SekkaContext};
 use crate::dictionary::immutable_dict::ImmutableFileDict;
 use crate::dictionary::user_dict::UserDict;
 use crate::dictionary::{DictError, Dictionary};
+use crate::key_map::{is_lone_modifier_key, keysym_from_windows_key, normalize_key};
 use crate::key_options::{
     is_valid_hint_keysym, is_valid_selection_keys, KeyState, PressAction, ReleaseAction,
 };
@@ -810,6 +811,9 @@ pub struct SekkaContextFfi {
     /// hints are off. It is in effect only while it differs from the sticky
     /// shift key (`apply_hint_key`).
     hint_keysym: u32,
+    /// The conversion trigger keys of `sekka_context_handle_key`, each already
+    /// normalized (`key_map::normalize_key`). Ctrl+j alone for a new context.
+    trigger_keys: Vec<(u32, u32)>,
 }
 
 impl SekkaContextFfi {
@@ -858,6 +862,7 @@ pub extern "C" fn sekka_context_new() -> *mut SekkaContextFfi {
             forward_key: false,
             keys: KeyState::new(),
             hint_keysym: 0,
+            trigger_keys: vec![normalize_key(DEFAULT_TRIGGER_KEY.0, DEFAULT_TRIGGER_KEY.1)],
         });
         Box::into_raw(ffi)
     })
@@ -1127,44 +1132,54 @@ pub unsafe extern "C" fn sekka_context_process_key_event(
     }
     catch_unwind(std::panic::AssertUnwindSafe(|| {
         let ctx = unsafe { &mut *ctx };
-        if is_release != 0 {
-            return process_release(ctx, keysym);
-        }
-
-        // Initialize the forward flag for this event (never carry over the previous one).
-        ctx.forward_key = false;
-
-        // A lone modifier key press counts as unconsumed and changes no state, no
-        // buffer and no last commit (so that Shift + a letter, or Ctrl then J, work).
-        if is_modifier_keysym(keysym) {
-            return 0;
-        }
-
-        // M010: SandS and sticky shift rewrite the press first. With both
-        // disabled this is always `Process` with the same keysym and no sticky
-        // key; only the Shift bit is removed, which nothing below reads.
-        match ctx.keys.press(keysym, modifiers) {
-            PressAction::Consume => 1,
-            PressAction::Process {
-                sticky,
-                keysym,
-                modifiers,
-            } => {
-                let typed = match sticky {
-                    Some(sticky) => type_sticky_key(ctx, sticky),
-                    None => false,
-                };
-                let consumed = process_press(ctx, keysym, modifiers);
-                if typed && consumed == 0 {
-                    ctx.forward_key = true;
-                    1
-                } else {
-                    consumed
-                }
-            }
-        }
+        process_key_event(ctx, keysym, modifiers, is_release != 0)
     }))
     .unwrap_or(0)
+}
+
+/// The body of `sekka_context_process_key_event`
+fn process_key_event(
+    ctx: &mut SekkaContextFfi,
+    keysym: u32,
+    modifiers: u32,
+    is_release: bool,
+) -> c_int {
+    if is_release {
+        return process_release(ctx, keysym);
+    }
+
+    // Initialize the forward flag for this event (never carry over the previous one).
+    ctx.forward_key = false;
+
+    // A lone modifier key press counts as unconsumed and changes no state, no
+    // buffer and no last commit (so that Shift + a letter, or Ctrl then J, work).
+    if is_modifier_keysym(keysym) {
+        return 0;
+    }
+
+    // M010: SandS and sticky shift rewrite the press first. With both
+    // disabled this is always `Process` with the same keysym and no sticky
+    // key; only the Shift bit is removed, which nothing below reads.
+    match ctx.keys.press(keysym, modifiers) {
+        PressAction::Consume => 1,
+        PressAction::Process {
+            sticky,
+            keysym,
+            modifiers,
+        } => {
+            let typed = match sticky {
+                Some(sticky) => type_sticky_key(ctx, sticky),
+                None => false,
+            };
+            let consumed = process_press(ctx, keysym, modifiers);
+            if typed && consumed == 0 {
+                ctx.forward_key = true;
+                1
+            } else {
+                consumed
+            }
+        }
+    }
 }
 
 /// The existing handling of one key press, after SandS and sticky shift
@@ -2107,26 +2122,308 @@ pub unsafe extern "C" fn sekka_context_trigger(ctx: *mut SekkaContextFfi) -> c_i
     }
     catch_unwind(std::panic::AssertUnwindSafe(|| {
         let ctx = unsafe { &mut *ctx };
-        // Initialize the forward flag for this event (never carry over the previous
-        // one; the same discipline as `sekka_context_process_key_event`). Without
-        // this, the forward flag of the previous key event would survive and a
-        // trigger press would deliver the raw key to the application twice.
-        ctx.forward_key = false;
-
-        // M010: a held SandS Space counts as used, and a pending sticky shift
-        // key is typed as itself before converting.
-        let typed = match ctx.keys.trigger() {
-            Some(sticky) => type_sticky_key(ctx, sticky),
-            None => false,
-        };
-        let consumed = process_trigger(ctx);
-        if typed && consumed == 0 {
-            ctx.forward_key = true;
-            1
-        } else {
-            consumed
-        }
+        trigger_key_event(ctx)
     }))
+    .unwrap_or(0)
+}
+
+/// The body of `sekka_context_trigger`
+fn trigger_key_event(ctx: &mut SekkaContextFfi) -> c_int {
+    // Initialize the forward flag for this event (never carry over the previous
+    // one; the same discipline as `sekka_context_process_key_event`). Without
+    // this, the forward flag of the previous key event would survive and a
+    // trigger press would deliver the raw key to the application twice.
+    ctx.forward_key = false;
+
+    // M010: a held SandS Space counts as used, and a pending sticky shift
+    // key is typed as itself before converting.
+    let typed = match ctx.keys.trigger() {
+        Some(sticky) => type_sticky_key(ctx, sticky),
+        None => false,
+    };
+    let consumed = process_trigger(ctx);
+    if typed && consumed == 0 {
+        ctx.forward_key = true;
+        1
+    } else {
+        consumed
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Key entry point with the trigger decision, key query and Windows key mapping
+// ---------------------------------------------------------------------------
+
+/// `sekka_context_query_key`: the key would not be consumed; the application
+/// gets it untouched
+pub const SEKKA_KEY_PASS: c_int = 0;
+/// `sekka_context_query_key`: the key would be consumed and not forwarded
+pub const SEKKA_KEY_EAT: c_int = 1;
+/// `sekka_context_query_key`: the key would be consumed, whatever it commits
+/// goes out first, and then the key itself is forwarded to the application
+pub const SEKKA_KEY_COMMIT_AND_FORWARD: c_int = 2;
+
+/// The trigger key of a new context: Ctrl+j
+const DEFAULT_TRIGGER_KEY: (u32, u32) = (0x6A, MOD_CTRL);
+
+/// The most trigger keys `sekka_context_set_trigger_keys` accepts
+const MAX_TRIGGER_KEYS: usize = 16;
+
+/// The X11 keysym of Space
+const SPACE_KEYSYM: u32 = 0x20;
+
+/// The body of `sekka_context_handle_key`: fcitx5-sekka's `SekkaState::keyEvent`
+/// decision order, applied to this context
+///
+/// 1. A lone modifier key (press or release) is not consumed and changes nothing.
+/// 2. A release takes the release path of `sekka_context_process_key_event`.
+/// 3. With SandS on, an unmodified Space press takes the press path of
+///    `sekka_context_process_key_event` before the trigger decision.
+/// 4. A key whose normalized form is one of the trigger keys runs
+///    `sekka_context_trigger`.
+/// 5. Anything else takes the press path of `sekka_context_process_key_event`
+///    with the keysym and modifiers as given (not normalized).
+fn handle_key_event(
+    ctx: &mut SekkaContextFfi,
+    keysym: u32,
+    modifiers: u32,
+    is_release: bool,
+) -> c_int {
+    if is_lone_modifier_key(keysym) {
+        return 0;
+    }
+    if is_release {
+        return process_key_event(ctx, keysym, modifiers, true);
+    }
+    if ctx.keys.options().sands_enabled && keysym == SPACE_KEYSYM && modifiers == 0 {
+        return process_key_event(ctx, keysym, modifiers, false);
+    }
+    if ctx.trigger_keys.contains(&normalize_key(keysym, modifiers)) {
+        return trigger_key_event(ctx);
+    }
+    process_key_event(ctx, keysym, modifiers, false)
+}
+
+/// The verdict `sekka_context_handle_key` would give for this key, worked out on
+/// a copy of the context so that nothing in `ctx` changes and nothing is learned
+fn query_key_event(ctx: &SekkaContextFfi, keysym: u32, modifiers: u32, is_release: bool) -> c_int {
+    let mut fork = SekkaContextFfi {
+        ctx: ctx.ctx.fork_without_learning(),
+        forward_key: ctx.forward_key,
+        keys: ctx.keys.clone(),
+        hint_keysym: ctx.hint_keysym,
+        trigger_keys: ctx.trigger_keys.clone(),
+    };
+    if handle_key_event(&mut fork, keysym, modifiers, is_release) == 0 {
+        SEKKA_KEY_PASS
+    } else if fork.forward_key {
+        SEKKA_KEY_COMMIT_AND_FORWARD
+    } else {
+        SEKKA_KEY_EAT
+    }
+}
+
+/// Sets the conversion trigger keys of `sekka_context_handle_key`
+///
+/// # Arguments
+/// * `ctx` - pointer to the input context
+/// * `keys` - `count` (keysym, modifiers) pairs flattened:
+///   `keys[2*i]` = keysym, `keys[2*i+1]` = modifiers (Shift `0x1`, Ctrl `0x4`,
+///   Alt `0x8`, Super `0x40`). May be NULL when `count` is 0.
+/// * `count` - the number of pairs, 0 to 16; 0 leaves no trigger key
+///
+/// Keys are compared after the same normalization as fcitx-utils'
+/// `Key::normalize()` on both sides, so Ctrl+j and Ctrl+J are the same key. A
+/// new context has Ctrl+j (`(0x6A, 0x4)`) alone. Whether an unmodified Space is
+/// one of the keys is handed to SandS (the `space_is_trigger` of
+/// `sekka_context_set_key_options`, which stays as the last call of either
+/// function set it); SandS and the sticky shift key themselves do not change,
+/// and neither does anything typed so far. `sekka_context_trigger` and
+/// `sekka_context_process_key_event` do not read these keys.
+///
+/// # Returns
+/// 1 when the keys were applied. 0 for a NULL `ctx`, a NULL `keys` with `count`
+/// above 0, a `count` above 16, or on panic; the previous keys then stay.
+///
+/// # Safety
+/// `ctx` must be NULL or an unfreed pointer returned by `sekka_context_new`.
+/// `keys` must be NULL or point to at least `2 * count` readable `u32` values.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_context_set_trigger_keys(
+    ctx: *mut SekkaContextFfi,
+    keys: *const u32,
+    count: usize,
+) -> c_int {
+    if ctx.is_null() || count > MAX_TRIGGER_KEYS || (keys.is_null() && count > 0) {
+        return 0;
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = unsafe { &mut *ctx };
+        let flat: &[u32] = if count == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(keys, count * 2) }
+        };
+        let trigger_keys: Vec<(u32, u32)> = flat
+            .chunks_exact(2)
+            .map(|pair| normalize_key(pair[0], pair[1]))
+            .collect();
+        let space_is_trigger = trigger_keys.contains(&normalize_key(SPACE_KEYSYM, 0));
+        ctx.trigger_keys = trigger_keys;
+        ctx.keys.set_space_is_trigger(space_is_trigger);
+        1
+    }))
+    .unwrap_or(0)
+}
+
+/// Processes a key event, deciding the conversion trigger itself
+///
+/// The entry point for a frontend that keeps no decisions of its own. It runs
+/// the order fcitx5-sekka's key handler uses, here in libsekka:
+///
+/// 1. A lone modifier key (Shift, Control, Meta, Alt, Super, Hyper, left or
+///    right) returns 0 and changes nothing, pressed or released.
+/// 2. A release is `sekka_context_process_key_event` with `is_release` set.
+/// 3. With SandS on (`sekka_context_set_key_options`), an unmodified Space press
+///    is `sekka_context_process_key_event`, even when Space is a trigger key:
+///    released alone, the Space then converts by itself.
+/// 4. A key that is one of the trigger keys (`sekka_context_set_trigger_keys`,
+///    compared after normalization) is `sekka_context_trigger`.
+/// 5. Any other key is `sekka_context_process_key_event` with `keysym` and
+///    `modifiers` as given.
+///
+/// # Arguments
+/// * `ctx` - pointer to the input context
+/// * `keysym` - the X11 key symbol value, read as by
+///   `sekka_context_process_key_event` (for Alt without Ctrl or Super, the
+///   character with Shift applied; `sekka_keysym_from_windows_key` gives it)
+/// * `modifiers` - Shift `0x1`, Ctrl `0x4`, Alt `0x8`, Super `0x40`
+/// * `is_release` - non-zero for a key release
+///
+/// The committed text is taken with `sekka_context_poll_output`, the forward
+/// request with `sekka_context_take_forward_key` (for a consumed release it
+/// means: deliver a Space press and release), and the preedit with
+/// `sekka_context_get_preedit` and `sekka_context_get_preedit_cursor_pos`.
+///
+/// # Returns
+/// 1 when the event was consumed and 0 when it was not. 0 for a NULL pointer
+/// or on panic.
+///
+/// # Safety
+/// `ctx` must be NULL or an unfreed pointer returned by `sekka_context_new`.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_context_handle_key(
+    ctx: *mut SekkaContextFfi,
+    keysym: u32,
+    modifiers: u32,
+    is_release: c_int,
+) -> c_int {
+    if ctx.is_null() {
+        return 0;
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = unsafe { &mut *ctx };
+        handle_key_event(ctx, keysym, modifiers, is_release != 0)
+    }))
+    .unwrap_or(0)
+}
+
+/// Tells what `sekka_context_handle_key` would do with a key, without doing it
+///
+/// For a frontend that must answer whether it takes a key before it handles the
+/// key (TSF's `OnTestKeyDown`). Nothing changes: not the context, not the
+/// output queue, not the forward request, not the guide, and no dictionary
+/// learns, even when the answer involves committing a staged candidate.
+///
+/// # Arguments
+/// The same as `sekka_context_handle_key`.
+///
+/// # Returns
+/// For `sekka_context_handle_key` called in the same state with the same key:
+/// - `SEKKA_KEY_PASS` (0) when it would return 0,
+/// - `SEKKA_KEY_EAT` (1) when it would return 1 with no forward request,
+/// - `SEKKA_KEY_COMMIT_AND_FORWARD` (2) when it would return 1 with a forward
+///   request (commit first, then let the application have the key).
+///
+/// `SEKKA_KEY_PASS` for a NULL pointer or on panic.
+///
+/// # Safety
+/// `ctx` must be NULL or an unfreed pointer returned by `sekka_context_new`.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_context_query_key(
+    ctx: *const SekkaContextFfi,
+    keysym: u32,
+    modifiers: u32,
+    is_release: c_int,
+) -> c_int {
+    if ctx.is_null() {
+        return SEKKA_KEY_PASS;
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = unsafe { &*ctx };
+        query_key_event(ctx, keysym, modifiers, is_release != 0)
+    }))
+    .unwrap_or(SEKKA_KEY_PASS)
+}
+
+/// Reads a Windows key event as the keysym and modifiers of
+/// `sekka_context_handle_key` and `sekka_context_query_key`
+///
+/// A pure function: it calls no OS API, and the caller collects the characters.
+///
+/// # Arguments
+/// * `vk` - the virtual key (the `wParam` of the key event)
+/// * `scan_code` - bits 16-23 of the `lParam`
+/// * `extended` - bit 24 of the `lParam` (non-zero for an extended key)
+/// * `ch` - the UTF-32 character `ToUnicodeEx` gives with the modifiers as they
+///   are, 0 when none; for VK_PACKET, the injected character
+/// * `ch_plain` - the character `ToUnicodeEx` gives with Ctrl and Alt released,
+///   0 when none
+/// * `modifiers` - Shift `0x1`, Ctrl `0x4`, Alt `0x8`, Super `0x40`
+/// * `out_keysym`, `out_modifiers` - where the result is written
+///
+/// A printable character is its own keysym; BackSpace, Tab, Return, Escape,
+/// the arrows, Home, End, Page Up/Down, Insert, Delete, F1-F24 and the lone
+/// modifier keys (left and right) come from a fixed table, never from the
+/// virtual key's number. With Ctrl or Super a letter is the uppercase letter
+/// (`VK 0x41-0x5A`); with Alt but neither Ctrl nor Super the key is
+/// `ch_plain` (Alt+f is `f`, Alt+Shift+f is `F`). The modifiers are written
+/// back with only the four bits above.
+///
+/// # Returns
+/// 1 after writing both outputs. 0 for a key with no keysym, a NULL output or
+/// on panic; nothing is written then.
+///
+/// # Safety
+/// `out_keysym` and `out_modifiers` must each be NULL or point to a writable
+/// `u32`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)] // the fixed C ABI of the Interface contract
+pub unsafe extern "C" fn sekka_keysym_from_windows_key(
+    vk: u32,
+    scan_code: u32,
+    extended: c_int,
+    ch: u32,
+    ch_plain: u32,
+    modifiers: u32,
+    out_keysym: *mut u32,
+    out_modifiers: *mut u32,
+) -> c_int {
+    if out_keysym.is_null() || out_modifiers.is_null() {
+        return 0;
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(
+        || match keysym_from_windows_key(vk, scan_code, extended != 0, ch, ch_plain, modifiers) {
+            Some((keysym, mods)) => {
+                unsafe {
+                    *out_keysym = keysym;
+                    *out_modifiers = mods;
+                }
+                1
+            }
+            None => 0,
+        },
+    ))
     .unwrap_or(0)
 }
 
@@ -8799,6 +9096,989 @@ mod tests {
             let enter = run_events(ctx, &[Ev::P(RETURN, 0)]);
             assert_eq!(sekka_context_is_registering(ctx), 0);
             assert_eq!(enter.output, "間道");
+            free_handles(handles);
+        }
+    }
+
+    // === Windows walking skeleton: the key entry point, the key query and the
+    // Windows key mapping ===
+
+    const KABI_SHIFT: u32 = 0x1;
+    const KABI_CTRL: u32 = 0x4;
+    const KABI_ALT: u32 = 0x8;
+
+    /// One key event: (keysym, modifiers, is_release)
+    type KabiEvent = (u32, u32, bool);
+
+    /// The dictionary the key tests convert with (headwords of fcitx5-sekka's
+    /// README key table)
+    fn kabi_dict_entries() -> Vec<(&'static str, Vec<DictEntry>)> {
+        let words = |list: &[&str]| list.iter().map(|w| DictEntry::new(*w)).collect();
+        vec![
+            ("かんじ", words(&["漢字", "感じ"])),
+            ("おこなu", words(&["行"])),
+            ("か", words(&["蚊", "火"])),
+        ]
+    }
+
+    /// A new context on the given dictionaries
+    unsafe fn kabi_context(handles: &RealDictHandles) -> *mut SekkaContextFfi {
+        unsafe {
+            let ctx = sekka_context_new();
+            assert!(!ctx.is_null());
+            let mut dicts = [handles.master_dict, handles.user_dict];
+            sekka_context_set_dictionaries(ctx, dicts.as_mut_ptr(), 2);
+            ctx
+        }
+    }
+
+    /// Everything a frontend can see after a key event
+    #[derive(Debug, PartialEq)]
+    struct KabiSeen {
+        consumed: c_int,
+        forward: c_int,
+        outputs: Vec<String>,
+        preedit: String,
+        cursor: c_int,
+        index: c_int,
+        candidates: Vec<String>,
+        registering: c_int,
+        guide: String,
+    }
+
+    /// Reads (and drains) what a frontend sees after a key event
+    unsafe fn kabi_seen(ctx: *mut SekkaContextFfi, consumed: c_int) -> KabiSeen {
+        unsafe {
+            let forward = sekka_context_take_forward_key(ctx);
+            let mut outputs = Vec::new();
+            while let Some(out) = take_output(ctx) {
+                outputs.push(out);
+            }
+            let guide_ptr = sekka_context_get_guide(ctx);
+            let guide = CStr::from_ptr(guide_ptr).to_str().unwrap().to_string();
+            sekka_free_string(guide_ptr);
+            KabiSeen {
+                consumed,
+                forward,
+                outputs,
+                preedit: preedit_string(ctx),
+                cursor: sekka_context_get_preedit_cursor_pos(ctx),
+                index: sekka_context_get_candidate_index(ctx),
+                candidates: window_candidates(ctx),
+                registering: sekka_context_is_registering(ctx),
+                guide,
+            }
+        }
+    }
+
+    unsafe fn kabi_handle(ctx: *mut SekkaContextFfi, ev: KabiEvent) -> c_int {
+        unsafe { sekka_context_handle_key(ctx, ev.0, ev.1, ev.2 as c_int) }
+    }
+
+    unsafe fn kabi_query(ctx: *mut SekkaContextFfi, ev: KabiEvent) -> c_int {
+        unsafe { sekka_context_query_key(ctx, ev.0, ev.1, ev.2 as c_int) }
+    }
+
+    fn kabi_press(keysym: u32, modifiers: u32) -> KabiEvent {
+        (keysym, modifiers, false)
+    }
+
+    /// The presses that type `text` (an uppercase letter with Shift, as
+    /// `sekka_keysym_from_windows_key` reads Shift+letter)
+    fn kabi_typing(text: &str) -> Vec<KabiEvent> {
+        text.chars()
+            .map(|c| {
+                let shift = if c.is_ascii_uppercase() {
+                    KABI_SHIFT
+                } else {
+                    0
+                };
+                kabi_press(c as u32, shift)
+            })
+            .collect()
+    }
+
+    /// One starting state of the key table: the SandS option, the trigger keys
+    /// (None keeps a new context's) and the events that lead to it
+    struct KabiState {
+        name: &'static str,
+        sands: bool,
+        triggers: Option<Vec<u32>>,
+        events: Vec<KabiEvent>,
+    }
+
+    fn kabi_states() -> Vec<KabiState> {
+        let ctrl_j = kabi_press(0x4A, KABI_CTRL);
+        let ctrl_r = kabi_press(0x52, KABI_CTRL);
+        let space = kabi_press(0x20, 0);
+        let staged = [kabi_typing("Kanji"), vec![ctrl_j]].concat();
+        let state = |name, sands, triggers: Option<Vec<u32>>, events: Vec<KabiEvent>| KabiState {
+            name,
+            sands,
+            triggers,
+            events,
+        };
+        vec![
+            state("empty", false, None, vec![]),
+            state("romaji", false, None, kabi_typing("Kanji")),
+            state("staged before the D-12 flush", false, None, staged.clone()),
+            state(
+                "after the D-12 flush",
+                false,
+                None,
+                [staged.clone(), kabi_typing("ok")].concat(),
+            ),
+            state(
+                "candidate window",
+                false,
+                None,
+                [staged.clone(), vec![ctrl_j]].concat(),
+            ),
+            state(
+                "word registration",
+                false,
+                None,
+                [staged.clone(), vec![ctrl_r]].concat(),
+            ),
+            state(
+                "word registration with romaji",
+                false,
+                None,
+                [staged.clone(), vec![ctrl_r], kabi_typing("ka")].concat(),
+            ),
+            state("SandS idle", true, None, vec![]),
+            state("SandS Space held", true, None, vec![space]),
+            state(
+                "SandS Space held after romaji",
+                true,
+                None,
+                [kabi_typing("ka"), vec![space]].concat(),
+            ),
+            state(
+                "SandS Space held with Space as a trigger",
+                true,
+                Some(vec![0x6A, KABI_CTRL, 0x20, 0]),
+                [kabi_typing("Kanji"), vec![space]].concat(),
+            ),
+        ]
+    }
+
+    /// The key table: every key of fcitx5-sekka's README key table and more
+    fn kabi_keys() -> Vec<(u32, u32)> {
+        let mut keys = Vec::new();
+        for c in b'a'..=b'z' {
+            keys.push((c as u32, 0));
+            keys.push(((c - 0x20) as u32, KABI_SHIFT));
+        }
+        for c in b'0'..=b'9' {
+            keys.push((c as u32, 0));
+        }
+        for c in *b"-;/.,@[]:'" {
+            keys.push((c as u32, 0));
+        }
+        for c in *b">!(+?=`~\"" {
+            keys.push((c as u32, KABI_SHIFT));
+        }
+        for sym in [
+            0x20, 0xFF08, 0xFF09, 0xFF0D, 0xFF1B, 0xFF51, 0xFF52, 0xFF53, 0xFF54, 0xFF50, 0xFF57,
+            0xFF55, 0xFF56, 0xFFFF, 0xFF8D,
+        ] {
+            keys.push((sym, 0));
+        }
+        keys.push((0x20, KABI_SHIFT));
+        for c in *b"JGNPUIKSRM" {
+            keys.push((c as u32, KABI_CTRL));
+        }
+        keys.push((b'j' as u32, KABI_CTRL));
+        keys.push((b'f' as u32, KABI_ALT));
+        keys.push((b'F' as u32, KABI_ALT | KABI_SHIFT));
+        keys.push((b'd' as u32, KABI_ALT));
+        keys.push((0xFF51, KABI_ALT));
+        keys.push((0xFFE1, KABI_SHIFT)); // a lone Shift
+        keys.push((0xFFE3, KABI_CTRL)); // a lone Ctrl
+        keys
+    }
+
+    /// Two contexts on the same dictionaries, both brought to `state` event by
+    /// event (so both see the same dictionary at every step)
+    unsafe fn kabi_pair(
+        handles: &RealDictHandles,
+        state: &KabiState,
+    ) -> (*mut SekkaContextFfi, *mut SekkaContextFfi) {
+        unsafe {
+            let a = kabi_context(handles);
+            let b = kabi_context(handles);
+            for ctx in [a, b] {
+                assert_eq!(
+                    sekka_context_set_key_options(ctx, state.sands as c_int, 0, 0),
+                    1
+                );
+                if let Some(keys) = &state.triggers {
+                    assert_eq!(
+                        sekka_context_set_trigger_keys(ctx, keys.as_ptr(), keys.len() / 2),
+                        1
+                    );
+                }
+            }
+            for &ev in &state.events {
+                let ca = kabi_handle(a, ev);
+                let cb = kabi_handle(b, ev);
+                assert_eq!(
+                    kabi_seen(a, ca),
+                    kabi_seen(b, cb),
+                    "setup of {}",
+                    state.name
+                );
+            }
+            (a, b)
+        }
+    }
+
+    /// The verdict `sekka_context_query_key` must give for a result of
+    /// `sekka_context_handle_key`
+    fn kabi_verdict(seen: &KabiSeen) -> c_int {
+        match (seen.consumed, seen.forward) {
+            (0, _) => SEKKA_KEY_PASS,
+            (_, 0) => SEKKA_KEY_EAT,
+            _ => SEKKA_KEY_COMMIT_AND_FORWARD,
+        }
+    }
+
+    #[test]
+    fn query_matches_production_for_every_key_in_every_state() {
+        unsafe {
+            let mut verdicts = std::collections::BTreeSet::new();
+            for state in kabi_states() {
+                let handles = context_with_real_dicts(&kabi_dict_entries());
+                for (keysym, modifiers) in kabi_keys() {
+                    for release in [false, true] {
+                        let ev = (keysym, modifiers, release);
+                        let (a, b) = kabi_pair(&handles, &state);
+                        let asked = kabi_query(a, ev);
+                        let consumed = kabi_handle(b, ev);
+                        let seen = kabi_seen(b, consumed);
+                        assert_eq!(
+                            asked,
+                            kabi_verdict(&seen),
+                            "state {}, key {:#x}/{:#x}, release {}: {:?}",
+                            state.name,
+                            keysym,
+                            modifiers,
+                            release,
+                            seen
+                        );
+                        verdicts.insert(asked);
+                        sekka_context_free(a);
+                        sekka_context_free(b);
+                    }
+                }
+                free_handles(handles);
+            }
+            // The table reaches all three verdicts.
+            assert_eq!(verdicts.len(), 3, "{verdicts:?}");
+        }
+    }
+
+    #[test]
+    fn query_matches_production_before_and_after_the_d12_flush() {
+        unsafe {
+            let handles = context_with_real_dicts(&kabi_dict_entries());
+            let ctx = kabi_context(&handles);
+            for ev in kabi_typing("Kanji") {
+                assert_eq!(kabi_query(ctx, ev), SEKKA_KEY_EAT);
+                assert_eq!(kabi_handle(ctx, ev), 1);
+            }
+            let ctrl_j = kabi_press(0x4A, KABI_CTRL);
+            assert_eq!(kabi_query(ctx, ctrl_j), SEKKA_KEY_EAT);
+            assert_eq!(kabi_handle(ctx, ctrl_j), 1);
+            assert_eq!(preedit_string(ctx), "漢字");
+            // Before the flush: Enter commits the staged word and forwards;
+            // a letter commits it and starts new romaji.
+            let enter = kabi_press(0xFF0D, 0);
+            assert_eq!(kabi_query(ctx, enter), SEKKA_KEY_COMMIT_AND_FORWARD);
+            let o = kabi_press(b'o' as u32, 0);
+            assert_eq!(kabi_query(ctx, o), SEKKA_KEY_EAT);
+            assert_eq!(kabi_handle(ctx, o), 1);
+            assert_eq!(take_output(ctx).as_deref(), Some("漢字"));
+            assert_eq!(sekka_context_take_forward_key(ctx), 0);
+            // After the flush: Enter commits the romaji and forwards.
+            assert_eq!(kabi_query(ctx, enter), SEKKA_KEY_COMMIT_AND_FORWARD);
+            assert_eq!(kabi_handle(ctx, enter), 1);
+            assert_eq!(sekka_context_take_forward_key(ctx), 1);
+            assert_eq!(take_output(ctx).as_deref(), Some("o"));
+            // Nothing left: Enter passes.
+            assert_eq!(kabi_query(ctx, enter), SEKKA_KEY_PASS);
+            assert_eq!(kabi_handle(ctx, enter), 0);
+            sekka_context_free(ctx);
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn query_matches_production_on_a_null_context() {
+        unsafe {
+            assert_eq!(
+                sekka_context_query_key(ptr::null(), b'a' as u32, 0, 0),
+                SEKKA_KEY_PASS
+            );
+        }
+    }
+
+    #[test]
+    fn query_leaves_state_unchanged_in_every_state() {
+        unsafe {
+            let probes = [
+                kabi_press(0xFF0D, 0),
+                kabi_press(b'a' as u32, 0),
+                kabi_press(0x4A, KABI_CTRL),
+                kabi_press(0x20, 0),
+                (0x20, 0, true),
+                kabi_press(0xFF08, 0),
+                kabi_press(0xFF1B, 0),
+                kabi_press(b's' as u32, 0),
+            ];
+            for state in kabi_states() {
+                let handles = context_with_real_dicts(&kabi_dict_entries());
+                for (keysym, modifiers) in kabi_keys() {
+                    for release in [false, true] {
+                        let ev = (keysym, modifiers, release);
+                        let (a, b) = kabi_pair(&handles, &state);
+                        for probe in probes.iter().copied().chain([ev]) {
+                            kabi_query(a, probe);
+                        }
+                        let before_a = kabi_seen(a, 0);
+                        let before_b = kabi_seen(b, 0);
+                        assert_eq!(before_a, before_b, "state {}", state.name);
+                        let ca = kabi_handle(a, ev);
+                        let seen_a = kabi_seen(a, ca);
+                        let cb = kabi_handle(b, ev);
+                        let seen_b = kabi_seen(b, cb);
+                        assert_eq!(
+                            seen_a, seen_b,
+                            "state {}, key {:#x}/{:#x}, release {}",
+                            state.name, keysym, modifiers, release
+                        );
+                        sekka_context_free(a);
+                        sekka_context_free(b);
+                    }
+                }
+                free_handles(handles);
+            }
+        }
+    }
+
+    /// The candidate window a fresh context shows for `Kanji` + Ctrl-J Ctrl-J
+    unsafe fn kabi_kanji_window(handles: &RealDictHandles) -> Vec<String> {
+        unsafe {
+            let ctx = kabi_context(handles);
+            for ev in kabi_typing("Kanji") {
+                kabi_handle(ctx, ev);
+            }
+            kabi_handle(ctx, kabi_press(0x4A, KABI_CTRL));
+            kabi_handle(ctx, kabi_press(0x4A, KABI_CTRL));
+            let list = window_candidates(ctx);
+            sekka_context_free(ctx);
+            list
+        }
+    }
+
+    #[test]
+    fn query_leaves_state_unchanged_and_learns_nothing() {
+        unsafe {
+            let handles = context_with_real_dicts(&kabi_dict_entries());
+            let before = kabi_kanji_window(&handles);
+            assert_eq!(before[..2], ["漢字", "感じ"]);
+
+            // The candidate window with the second candidate selected: Enter,
+            // a letter or Space would commit and learn 感じ.
+            let ctx = kabi_context(&handles);
+            for ev in kabi_typing("Kanji") {
+                kabi_handle(ctx, ev);
+            }
+            kabi_handle(ctx, kabi_press(0x4A, KABI_CTRL));
+            kabi_handle(ctx, kabi_press(0x4A, KABI_CTRL));
+            sekka_context_select_candidate(ctx, 1);
+            let seen = kabi_seen(ctx, 0);
+            for ev in [
+                kabi_press(0xFF0D, 0),
+                kabi_press(b'a' as u32, 0),
+                kabi_press(0x20, 0),
+                kabi_press(b'M' as u32, KABI_CTRL),
+                kabi_press(0xFF51, 0),
+            ] {
+                assert_ne!(kabi_query(ctx, ev), SEKKA_KEY_PASS);
+            }
+            assert_eq!(kabi_seen(ctx, 0), seen);
+            assert_eq!(kabi_kanji_window(&handles), before);
+
+            // Handling the key for real does learn, so the check above can fail.
+            assert_eq!(kabi_handle(ctx, kabi_press(0xFF0D, 0)), 1);
+            assert_eq!(take_output(ctx).as_deref(), Some("感じ"));
+            assert_eq!(kabi_kanji_window(&handles)[..2], ["感じ", "漢字"]);
+            sekka_context_free(ctx);
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn query_leaves_state_unchanged_for_registration_enter() {
+        unsafe {
+            let handles = context_with_real_dicts(&kabi_dict_entries());
+            let ctx = kabi_context(&handles);
+            for ev in kabi_typing("Kanji") {
+                kabi_handle(ctx, ev);
+            }
+            kabi_handle(ctx, kabi_press(0x4A, KABI_CTRL));
+            kabi_handle(ctx, kabi_press(0x52, KABI_CTRL));
+            for ev in kabi_typing("ka") {
+                kabi_handle(ctx, ev);
+            }
+            let before = kabi_kanji_window(&handles);
+            let seen = kabi_seen(ctx, 0);
+            assert_eq!(seen.registering, 1);
+            // Enter would register `ka` under かんじ and save the user dictionary.
+            assert_eq!(kabi_query(ctx, kabi_press(0xFF0D, 0)), SEKKA_KEY_EAT);
+            assert_eq!(kabi_seen(ctx, 0), seen);
+            assert_eq!(kabi_kanji_window(&handles), before);
+
+            // Handling Enter for real registers the typed `ka` first under かんじ.
+            assert_eq!(kabi_handle(ctx, kabi_press(0xFF0D, 0)), 1);
+            assert_eq!(kabi_kanji_window(&handles)[0], "ka");
+            sekka_context_free(ctx);
+            free_handles(handles);
+        }
+    }
+
+    // --- sekka_context_set_trigger_keys and normalization ---
+
+    #[test]
+    fn trigger_keys_normalize_like_fcitx5() {
+        use crate::key_map::normalize_key;
+        assert_eq!(normalize_key(0x6A, KABI_CTRL), (0x4A, KABI_CTRL));
+        assert_eq!(normalize_key(0x4A, KABI_CTRL), (0x4A, KABI_CTRL));
+        assert_eq!(
+            normalize_key(0x6A, KABI_CTRL | KABI_SHIFT),
+            (0x4A, KABI_CTRL | KABI_SHIFT)
+        );
+        assert_eq!(normalize_key(0x61, KABI_SHIFT), (0x41, 0));
+        assert_eq!(normalize_key(0x41, KABI_SHIFT), (0x41, 0));
+        assert_eq!(normalize_key(0x61, 0), (0x61, 0));
+        assert_eq!(normalize_key(b'!' as u32, KABI_SHIFT), (b'!' as u32, 0));
+        assert_eq!(
+            normalize_key(b'!' as u32, KABI_SHIFT | KABI_ALT),
+            (b'!' as u32, KABI_ALT)
+        );
+        assert_eq!(normalize_key(0x20, KABI_SHIFT), (0x20, KABI_SHIFT));
+        assert_eq!(normalize_key(0x20, 0), (0x20, 0));
+        assert_eq!(normalize_key(0xFF0D, KABI_SHIFT), (0xFF0D, KABI_SHIFT));
+        assert_eq!(normalize_key(0xFE20, KABI_SHIFT), (0xFF09, KABI_SHIFT));
+        assert_eq!(normalize_key(0xFFE3, KABI_CTRL), (0xFFE3, 0));
+        assert_eq!(
+            normalize_key(0xFFE1, KABI_SHIFT | KABI_CTRL),
+            (0xFFE1, KABI_CTRL)
+        );
+        // Bits other than Shift, Ctrl, Alt and Super are dropped.
+        assert_eq!(
+            normalize_key(0x6A, KABI_CTRL | 0x2 | 0x10),
+            (0x4A, KABI_CTRL)
+        );
+    }
+
+    /// Types `Kanji`, presses `key` and returns the preedit
+    unsafe fn kabi_kanji_then(ctx: *mut SekkaContextFfi, key: KabiEvent) -> (c_int, String) {
+        unsafe {
+            sekka_context_reset(ctx);
+            for ev in kabi_typing("Kanji") {
+                kabi_handle(ctx, ev);
+            }
+            let consumed = kabi_handle(ctx, key);
+            let preedit = preedit_string(ctx);
+            sekka_context_take_forward_key(ctx);
+            while take_output(ctx).is_some() {}
+            (consumed, preedit)
+        }
+    }
+
+    #[test]
+    fn trigger_keys_default_is_ctrl_j_in_either_case() {
+        unsafe {
+            let handles = context_with_real_dicts(&kabi_dict_entries());
+            let ctx = kabi_context(&handles);
+            for key in [kabi_press(0x4A, KABI_CTRL), kabi_press(0x6A, KABI_CTRL)] {
+                assert_eq!(kabi_kanji_then(ctx, key), (1, "漢字".to_string()));
+            }
+            // Ctrl+Shift+J is another key: it commits the romaji and forwards.
+            assert_eq!(
+                kabi_kanji_then(ctx, kabi_press(0x4A, KABI_CTRL | KABI_SHIFT)),
+                (1, String::new())
+            );
+            sekka_context_free(ctx);
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn trigger_keys_replace_the_set() {
+        unsafe {
+            let handles = context_with_real_dicts(&kabi_dict_entries());
+            let ctx = kabi_context(&handles);
+            // Uppercase in the set, lowercase on the key.
+            let keys = [0x4B_u32, KABI_CTRL, 0xFF0D, KABI_SHIFT];
+            assert_eq!(sekka_context_set_trigger_keys(ctx, keys.as_ptr(), 2), 1);
+            assert_eq!(
+                kabi_kanji_then(ctx, kabi_press(0x6B, KABI_CTRL)),
+                (1, "漢字".to_string())
+            );
+            assert_eq!(
+                kabi_kanji_then(ctx, kabi_press(0xFF0D, KABI_SHIFT)),
+                (1, "漢字".to_string())
+            );
+            // Ctrl-J is no longer a trigger key: it commits the romaji as it is.
+            let (consumed, preedit) = kabi_kanji_then(ctx, kabi_press(0x4A, KABI_CTRL));
+            assert_eq!((consumed, preedit.as_str()), (1, ""));
+            // The other entry points keep their meaning.
+            sekka_context_reset(ctx);
+            for ev in kabi_typing("Kanji") {
+                kabi_handle(ctx, ev);
+            }
+            assert_eq!(sekka_context_trigger(ctx), 1);
+            assert_eq!(preedit_string(ctx), "漢字");
+
+            // No trigger key at all (a NULL array is fine for 0).
+            assert_eq!(sekka_context_set_trigger_keys(ctx, ptr::null(), 0), 1);
+            let (_, preedit) = kabi_kanji_then(ctx, kabi_press(0x4B, KABI_CTRL));
+            assert_eq!(preedit, "");
+            sekka_context_free(ctx);
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn trigger_keys_rejects_bad_arguments_and_keeps_the_set() {
+        unsafe {
+            let handles = context_with_real_dicts(&kabi_dict_entries());
+            let ctx = kabi_context(&handles);
+            let many = [0x4B_u32, KABI_CTRL].repeat(17);
+            assert_eq!(sekka_context_set_trigger_keys(ctx, many.as_ptr(), 17), 0);
+            assert_eq!(sekka_context_set_trigger_keys(ctx, ptr::null(), 1), 0);
+            assert_eq!(
+                sekka_context_set_trigger_keys(ptr::null_mut(), many.as_ptr(), 1),
+                0
+            );
+            // Still Ctrl-J.
+            assert_eq!(
+                kabi_kanji_then(ctx, kabi_press(0x4A, KABI_CTRL)),
+                (1, "漢字".to_string())
+            );
+            // Sixteen is accepted.
+            assert_eq!(sekka_context_set_trigger_keys(ctx, many.as_ptr(), 16), 1);
+            assert_eq!(
+                kabi_kanji_then(ctx, kabi_press(0x4B, KABI_CTRL)),
+                (1, "漢字".to_string())
+            );
+            sekka_context_free(ctx);
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn trigger_keys_with_space_make_a_sands_tap_convert() {
+        unsafe {
+            let handles = context_with_real_dicts(&kabi_dict_entries());
+            let ctx = kabi_context(&handles);
+            assert_eq!(sekka_context_set_key_options(ctx, 1, 0, 0), 1);
+            let keys = [0x6A_u32, KABI_CTRL, 0x20, 0];
+            assert_eq!(sekka_context_set_trigger_keys(ctx, keys.as_ptr(), 2), 1);
+            assert!(ctx.as_ref().unwrap().keys.options().sands_enabled);
+            assert!(ctx.as_ref().unwrap().keys.options().space_is_trigger);
+            for ev in kabi_typing("Kanji") {
+                kabi_handle(ctx, ev);
+            }
+            assert_eq!(kabi_handle(ctx, kabi_press(0x20, 0)), 1);
+            assert_eq!(preedit_string(ctx), "Kanji");
+            assert_eq!(kabi_handle(ctx, (0x20, 0, true)), 1);
+            assert_eq!(preedit_string(ctx), "漢字");
+            assert_eq!(sekka_context_take_forward_key(ctx), 0);
+
+            // Without Space in the set the tap is a Space again.
+            let keys = [0x6A_u32, KABI_CTRL];
+            assert_eq!(sekka_context_set_trigger_keys(ctx, keys.as_ptr(), 1), 1);
+            assert!(!ctx.as_ref().unwrap().keys.options().space_is_trigger);
+            assert!(ctx.as_ref().unwrap().keys.options().sands_enabled);
+            sekka_context_free(ctx);
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn trigger_keys_space_without_sands_converts_on_press() {
+        unsafe {
+            let handles = context_with_real_dicts(&kabi_dict_entries());
+            let ctx = kabi_context(&handles);
+            let keys = [0x20_u32, 0];
+            assert_eq!(sekka_context_set_trigger_keys(ctx, keys.as_ptr(), 1), 1);
+            assert_eq!(
+                kabi_kanji_then(ctx, kabi_press(0x20, 0)),
+                (1, "漢字".to_string())
+            );
+            sekka_context_free(ctx);
+            free_handles(handles);
+        }
+    }
+
+    // --- sekka_context_handle_key against the existing functions ---
+
+    /// fcitx5-sekka's `SekkaState::keyEvent` decision, written out with the
+    /// existing functions (the trigger keys are given literally)
+    unsafe fn kabi_fcitx5_order(
+        ctx: *mut SekkaContextFfi,
+        sands: bool,
+        triggers: &[(u32, u32)],
+        ev: KabiEvent,
+    ) -> c_int {
+        unsafe {
+            let (keysym, modifiers, release) = ev;
+            let lone_modifier = matches!(keysym, 0xFFE1..=0xFFE4 | 0xFFE7..=0xFFEE);
+            if lone_modifier {
+                0
+            } else if release {
+                sekka_context_process_key_event(ctx, keysym, modifiers, 1)
+            } else if sands && keysym == 0x20 && modifiers == 0 {
+                sekka_context_process_key_event(ctx, keysym, modifiers, 0)
+            } else if triggers.contains(&(keysym, modifiers)) {
+                sekka_context_trigger(ctx)
+            } else {
+                sekka_context_process_key_event(ctx, keysym, modifiers, 0)
+            }
+        }
+    }
+
+    #[test]
+    fn handle_key_follows_the_fcitx5_order_for_every_key_in_every_state() {
+        unsafe {
+            for state in kabi_states() {
+                let handles = context_with_real_dicts(&kabi_dict_entries());
+                // The normalized forms of the state's trigger keys, written out.
+                let triggers: Vec<(u32, u32)> = match &state.triggers {
+                    None => vec![(0x4A, KABI_CTRL), (0x6A, KABI_CTRL)],
+                    Some(_) => vec![(0x4A, KABI_CTRL), (0x6A, KABI_CTRL), (0x20, 0)],
+                };
+                for (keysym, modifiers) in kabi_keys() {
+                    for release in [false, true] {
+                        let ev = (keysym, modifiers, release);
+                        let (a, b) = kabi_pair(&handles, &state);
+                        let ca = kabi_handle(a, ev);
+                        let seen_a = kabi_seen(a, ca);
+                        let cb = kabi_fcitx5_order(b, state.sands, &triggers, ev);
+                        let seen_b = kabi_seen(b, cb);
+                        assert_eq!(
+                            seen_a, seen_b,
+                            "state {}, key {:#x}/{:#x}, release {}",
+                            state.name, keysym, modifiers, release
+                        );
+                        sekka_context_free(a);
+                        sekka_context_free(b);
+                    }
+                }
+                free_handles(handles);
+            }
+        }
+    }
+
+    #[test]
+    fn handle_key_ignores_lone_modifiers_and_null() {
+        unsafe {
+            let ctx = sekka_context_new();
+            sekka_context_set_key_options(ctx, 1, 0, 0);
+            for ev in kabi_typing("ka") {
+                assert_eq!(kabi_handle(ctx, ev), 1);
+            }
+            for sym in [
+                0xFFE1, 0xFFE2, 0xFFE3, 0xFFE4, 0xFFE7, 0xFFE8, 0xFFE9, 0xFFEA, 0xFFEB, 0xFFEC,
+                0xFFED, 0xFFEE,
+            ] {
+                for release in [0, 1] {
+                    assert_eq!(sekka_context_handle_key(ctx, sym, KABI_SHIFT, release), 0);
+                    assert_eq!(sekka_context_query_key(ctx, sym, KABI_SHIFT, release), 0);
+                }
+            }
+            assert_eq!(preedit_string(ctx), "ka");
+            assert_eq!(
+                sekka_context_handle_key(ptr::null_mut(), b'a' as u32, 0, 0),
+                0
+            );
+            sekka_context_free(ctx);
+        }
+    }
+
+    // --- sekka_keysym_from_windows_key ---
+
+    /// Calls the C ABI and returns the result, or None for 0
+    fn kabi_win(
+        vk: u32,
+        scan: u32,
+        extended: bool,
+        ch: u32,
+        ch_plain: u32,
+        modifiers: u32,
+    ) -> Option<(u32, u32)> {
+        let mut keysym = 0xDEAD_u32;
+        let mut mods = 0xBEEF_u32;
+        let ok = unsafe {
+            sekka_keysym_from_windows_key(
+                vk,
+                scan,
+                extended as c_int,
+                ch,
+                ch_plain,
+                modifiers,
+                &mut keysym,
+                &mut mods,
+            )
+        };
+        if ok == 1 {
+            Some((keysym, mods))
+        } else {
+            assert_eq!((keysym, mods), (0xDEAD, 0xBEEF), "nothing is written on 0");
+            None
+        }
+    }
+
+    #[test]
+    fn windows_key_map_vk_0x21_to_0x2e_never_become_symbols() {
+        for vk in 0x21..=0x2E_u32 {
+            for ch in [0, vk] {
+                let (keysym, mods) = kabi_win(vk, 0, false, ch, ch, 0).expect("mapped");
+                assert!(
+                    !(0x20..=0x7E).contains(&keysym),
+                    "VK {vk:#x} became {keysym:#x}"
+                );
+                assert_eq!(mods, 0);
+            }
+        }
+        assert_eq!(kabi_win(0x21, 0x49, true, 0, 0, 0), Some((0xFF55, 0)));
+        assert_eq!(kabi_win(0x22, 0x51, true, 0, 0, 0), Some((0xFF56, 0)));
+        assert_eq!(kabi_win(0x23, 0x4F, true, 0, 0, 0), Some((0xFF57, 0)));
+        assert_eq!(kabi_win(0x24, 0x47, true, 0, 0, 0), Some((0xFF50, 0)));
+        assert_eq!(kabi_win(0x25, 0x4B, true, 0, 0, 0), Some((0xFF51, 0)));
+        assert_eq!(kabi_win(0x26, 0x48, true, 0, 0, 0), Some((0xFF52, 0)));
+        assert_eq!(kabi_win(0x27, 0x4D, true, 0, 0, 0), Some((0xFF53, 0)));
+        assert_eq!(kabi_win(0x28, 0x50, true, 0, 0, 0), Some((0xFF54, 0)));
+        assert_eq!(kabi_win(0x2D, 0x52, true, 0, 0, 0), Some((0xFF63, 0)));
+        assert_eq!(kabi_win(0x2E, 0x53, true, 0, 0, 0), Some((0xFFFF, 0)));
+    }
+
+    #[test]
+    fn windows_key_map_letters_and_modifiers() {
+        // Ctrl+J: ToUnicodeEx gives LF with Ctrl, `j` without.
+        assert_eq!(
+            kabi_win(0x4A, 0x24, false, 0x0A, b'j' as u32, KABI_CTRL),
+            Some((0x4A, KABI_CTRL))
+        );
+        assert_eq!(
+            kabi_win(0x47, 0x22, false, 0x07, b'g' as u32, KABI_CTRL),
+            Some((0x47, KABI_CTRL))
+        );
+        // Ctrl+Shift+J and Super+j are the uppercase letter too.
+        assert_eq!(
+            kabi_win(0x4A, 0x24, false, 0x0A, b'J' as u32, KABI_CTRL | KABI_SHIFT),
+            Some((0x4A, KABI_CTRL | KABI_SHIFT))
+        );
+        assert_eq!(
+            kabi_win(0x4A, 0x24, false, b'j' as u32, b'j' as u32, 0x40),
+            Some((0x4A, 0x40))
+        );
+        // Shift+K is `K` with Shift.
+        assert_eq!(
+            kabi_win(0x4B, 0x25, false, b'K' as u32, b'K' as u32, KABI_SHIFT),
+            Some((b'K' as u32, KABI_SHIFT))
+        );
+        assert_eq!(
+            kabi_win(0x4B, 0x25, false, b'k' as u32, b'k' as u32, 0),
+            Some((b'k' as u32, 0))
+        );
+        // Alt+F is `f`, Alt+Shift+F is `F` (the character without Ctrl and Alt).
+        assert_eq!(
+            kabi_win(0x46, 0x21, false, 0, b'f' as u32, KABI_ALT),
+            Some((b'f' as u32, KABI_ALT))
+        );
+        assert_eq!(
+            kabi_win(0x46, 0x21, false, 0, b'F' as u32, KABI_ALT | KABI_SHIFT),
+            Some((b'F' as u32, KABI_ALT | KABI_SHIFT))
+        );
+        // Shift with a symbol is the symbol (JIS layout: Shift+. is `>`).
+        assert_eq!(
+            kabi_win(0xBE, 0x34, false, b'>' as u32, b'>' as u32, KABI_SHIFT),
+            Some((b'>' as u32, KABI_SHIFT))
+        );
+        // Ctrl with a digit, where ToUnicodeEx gives nothing with Ctrl.
+        assert_eq!(
+            kabi_win(0x31, 0x02, false, 0, b'1' as u32, KABI_CTRL),
+            Some((b'1' as u32, KABI_CTRL))
+        );
+        // Space.
+        assert_eq!(kabi_win(0x20, 0x39, false, 0x20, 0x20, 0), Some((0x20, 0)));
+        // Unknown modifier bits are dropped.
+        assert_eq!(
+            kabi_win(0x41, 0x1E, false, b'a' as u32, b'a' as u32, 0x2 | 0x100),
+            Some((b'a' as u32, 0))
+        );
+    }
+
+    #[test]
+    fn windows_key_map_non_printing_keys() {
+        // Enter, Tab, BackSpace and Escape come from the table, not from the
+        // control character ToUnicodeEx gives.
+        assert_eq!(
+            kabi_win(0x0D, 0x1C, false, 0x0D, 0x0D, 0),
+            Some((0xFF0D, 0))
+        );
+        assert_eq!(kabi_win(0x0D, 0x1C, true, 0x0D, 0x0D, 0), Some((0xFF0D, 0)));
+        assert_eq!(
+            kabi_win(0x09, 0x0F, false, 0x09, 0x09, 0),
+            Some((0xFF09, 0))
+        );
+        assert_eq!(
+            kabi_win(0x09, 0x0F, false, 0x09, 0x09, KABI_SHIFT),
+            Some((0xFF09, KABI_SHIFT))
+        );
+        assert_eq!(
+            kabi_win(0x08, 0x0E, false, 0x08, 0x08, 0),
+            Some((0xFF08, 0))
+        );
+        assert_eq!(
+            kabi_win(0x1B, 0x01, false, 0x1B, 0x1B, 0),
+            Some((0xFF1B, 0))
+        );
+        assert_eq!(
+            kabi_win(0x25, 0x4B, true, 0, 0, KABI_ALT),
+            Some((0xFF51, KABI_ALT))
+        );
+        assert_eq!(kabi_win(0x70, 0x3B, false, 0, 0, 0), Some((0xFFBE, 0)));
+        assert_eq!(kabi_win(0x87, 0, false, 0, 0, 0), Some((0xFFBE + 23, 0)));
+    }
+
+    #[test]
+    fn windows_key_map_vk_packet() {
+        assert_eq!(
+            kabi_win(0xE7, 0, false, 0x3042, 0, 0),
+            Some((0x0100_3042, 0))
+        );
+        assert_eq!(
+            kabi_win(0xE7, 0, false, b'a' as u32, 0, 0),
+            Some((b'a' as u32, 0))
+        );
+        assert_eq!(kabi_win(0xE7, 0, false, 0xE9, 0, 0), Some((0xE9, 0)));
+        assert_eq!(
+            kabi_win(0xE7, 0, false, 0x1F600, 0, 0),
+            Some((0x0101_F600, 0))
+        );
+        assert_eq!(kabi_win(0xE7, 0, false, 0, 0, 0), None);
+    }
+
+    #[test]
+    fn windows_key_map_lone_modifiers_left_and_right() {
+        assert_eq!(
+            kabi_win(0xA0, 0x2A, false, 0, 0, KABI_SHIFT),
+            Some((0xFFE1, KABI_SHIFT))
+        );
+        assert_eq!(
+            kabi_win(0xA1, 0x36, false, 0, 0, KABI_SHIFT),
+            Some((0xFFE2, KABI_SHIFT))
+        );
+        assert_eq!(
+            kabi_win(0x10, 0x2A, false, 0, 0, KABI_SHIFT),
+            Some((0xFFE1, KABI_SHIFT))
+        );
+        assert_eq!(
+            kabi_win(0x10, 0x36, false, 0, 0, KABI_SHIFT),
+            Some((0xFFE2, KABI_SHIFT))
+        );
+        assert_eq!(
+            kabi_win(0xA2, 0x1D, false, 0, 0, KABI_CTRL),
+            Some((0xFFE3, KABI_CTRL))
+        );
+        assert_eq!(
+            kabi_win(0xA3, 0x1D, true, 0, 0, KABI_CTRL),
+            Some((0xFFE4, KABI_CTRL))
+        );
+        assert_eq!(
+            kabi_win(0x11, 0x1D, false, 0, 0, KABI_CTRL),
+            Some((0xFFE3, KABI_CTRL))
+        );
+        assert_eq!(
+            kabi_win(0x11, 0x1D, true, 0, 0, KABI_CTRL),
+            Some((0xFFE4, KABI_CTRL))
+        );
+        assert_eq!(
+            kabi_win(0xA4, 0x38, false, 0, 0, KABI_ALT),
+            Some((0xFFE9, KABI_ALT))
+        );
+        assert_eq!(
+            kabi_win(0xA5, 0x38, true, 0, 0, KABI_ALT),
+            Some((0xFFEA, KABI_ALT))
+        );
+        assert_eq!(
+            kabi_win(0x12, 0x38, false, 0, 0, KABI_ALT),
+            Some((0xFFE9, KABI_ALT))
+        );
+        assert_eq!(
+            kabi_win(0x12, 0x38, true, 0, 0, KABI_ALT),
+            Some((0xFFEA, KABI_ALT))
+        );
+        assert_eq!(kabi_win(0x5B, 0x5B, true, 0, 0, 0x40), Some((0xFFEB, 0x40)));
+        assert_eq!(kabi_win(0x5C, 0x5C, true, 0, 0, 0x40), Some((0xFFEC, 0x40)));
+        // The mapped modifiers are lone modifier keys for the key entry point.
+        for keysym in [
+            0xFFE1, 0xFFE2, 0xFFE3, 0xFFE4, 0xFFE9, 0xFFEA, 0xFFEB, 0xFFEC,
+        ] {
+            assert!(crate::key_map::is_lone_modifier_key(keysym));
+        }
+    }
+
+    #[test]
+    fn windows_key_map_keys_without_a_keysym_and_null_outputs() {
+        // Caps Lock, an IME key and a dead key give nothing.
+        assert_eq!(kabi_win(0x14, 0x3A, false, 0, 0, 0), None);
+        assert_eq!(kabi_win(0x19, 0, false, 0, 0, 0), None);
+        assert_eq!(kabi_win(0xDE, 0x28, false, 0, 0, 0), None);
+        // A control character alone is not a key.
+        assert_eq!(kabi_win(0x41, 0x1E, false, 0x01, 0x7F, 0), None);
+        unsafe {
+            let mut out = 0_u32;
+            assert_eq!(
+                sekka_keysym_from_windows_key(0x41, 0, 0, 0x61, 0x61, 0, ptr::null_mut(), &mut out),
+                0
+            );
+            assert_eq!(
+                sekka_keysym_from_windows_key(0x41, 0, 0, 0x61, 0x61, 0, &mut out, ptr::null_mut()),
+                0
+            );
+            assert_eq!(out, 0);
+        }
+    }
+
+    #[test]
+    fn windows_key_map_feeds_the_key_entry_point() {
+        // Shift+K a n j i Ctrl+J, mapped from Windows key events, converts.
+        unsafe {
+            let handles = context_with_real_dicts(&kabi_dict_entries());
+            let ctx = kabi_context(&handles);
+            let events = [
+                (0x4B, b'K', b'K', KABI_SHIFT),
+                (0x41, b'a', b'a', 0),
+                (0x4E, b'n', b'n', 0),
+                (0x4A, b'j', b'j', 0),
+                (0x49, b'i', b'i', 0),
+                (0x4A, 0x0A, b'j', KABI_CTRL),
+            ];
+            for (vk, ch, plain, mods) in events {
+                let (keysym, mods) =
+                    kabi_win(vk, 0, false, ch as u32, plain as u32, mods).expect("mapped");
+                assert_eq!(sekka_context_handle_key(ctx, keysym, mods, 0), 1);
+            }
+            assert_eq!(preedit_string(ctx), "漢字");
+            sekka_context_free(ctx);
             free_handles(handles);
         }
     }

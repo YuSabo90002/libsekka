@@ -155,6 +155,14 @@ impl KeyState {
         valid
     }
 
+    /// Changes only whether an unmodified Space is a conversion trigger key
+    ///
+    /// SandS, the sticky shift key, a held Space and a pending sticky key stay
+    /// as they are; the new value applies from the next Space release.
+    pub fn set_space_is_trigger(&mut self, space_is_trigger: bool) {
+        self.options.space_is_trigger = space_is_trigger;
+    }
+
     /// The current options
     pub fn options(&self) -> KeyOptions {
         self.options

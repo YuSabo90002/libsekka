@@ -15,6 +15,7 @@ pub mod dictionary;
 pub mod fuzzy;
 pub mod hint;
 pub mod kana_romaji;
+pub mod key_map;
 pub mod key_options;
 pub mod romaji;
 pub mod roman_index;
