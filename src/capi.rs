@@ -995,16 +995,21 @@ pub unsafe extern "C" fn sekka_context_set_hint_key(
     }
     catch_unwind(std::panic::AssertUnwindSafe(|| {
         let ctx = unsafe { &mut *ctx };
-        let valid = hint_keysym == 0 || is_valid_hint_keysym(hint_keysym);
-        ctx.hint_keysym = if valid { hint_keysym } else { 0 };
-        ctx.apply_hint_key();
-        if valid {
-            1
-        } else {
-            0
-        }
+        set_hint_keysym(ctx, hint_keysym)
     }))
     .unwrap_or(0)
+}
+
+/// The body of `sekka_context_set_hint_key`
+fn set_hint_keysym(ctx: &mut SekkaContextFfi, hint_keysym: u32) -> c_int {
+    let valid = hint_keysym == 0 || is_valid_hint_keysym(hint_keysym);
+    ctx.hint_keysym = if valid { hint_keysym } else { 0 };
+    ctx.apply_hint_key();
+    if valid {
+        1
+    } else {
+        0
+    }
 }
 
 /// Sets the keys that pick a candidate in the candidate window (M013, ddskk's
@@ -1017,7 +1022,10 @@ pub unsafe extern "C" fn sekka_context_set_hint_key(
 /// the page size: the trigger, Ctrl-J and Ctrl-N move to the head of the next
 /// page and Ctrl-P to the head of the previous page, so the frontend shows the
 /// page starting at `(index / len) * len`, where `index` is
-/// `sekka_context_get_candidate_index` and `len` the number of keys.
+/// `sekka_context_get_candidate_index` and `len` the number of keys. The page
+/// functions (`sekka_context_get_page_start`, `sekka_context_get_page_label`
+/// and the rest) give that page and its labels from these keys, so the frontend
+/// need not keep its own copy.
 ///
 /// # Arguments
 /// * `ctx` - pointer to the input context
@@ -1333,25 +1341,30 @@ pub unsafe extern "C" fn sekka_context_get_preedit(ctx: *mut SekkaContextFfi) ->
     }
     catch_unwind(std::panic::AssertUnwindSafe(|| {
         let ctx = unsafe { &mut *ctx };
-        let mut preedit = ctx
-            .ctx
-            .registration_word()
-            .unwrap_or_else(|| ctx.ctx.get_preedit().to_string());
-        // M010: a pending sticky shift key is shown at the cursor.
-        if let Some(sticky) = ctx.keys.pending_sticky_char() {
-            let pos = preedit_cursor_byte_pos(&ctx.ctx).min(preedit.len());
-            if preedit.is_char_boundary(pos) {
-                preedit.insert(pos, sticky);
-            } else {
-                preedit.push(sticky);
-            }
-        }
-        match CString::new(preedit) {
+        match CString::new(preedit_text(ctx)) {
             Ok(cstr) => cstr.into_raw(),
             Err(_) => ptr::null_mut(),
         }
     }))
     .unwrap_or(ptr::null_mut())
+}
+
+/// The string `sekka_context_get_preedit` returns
+fn preedit_text(ctx: &SekkaContextFfi) -> String {
+    let mut preedit = ctx
+        .ctx
+        .registration_word()
+        .unwrap_or_else(|| ctx.ctx.get_preedit().to_string());
+    // M010: a pending sticky shift key is shown at the cursor.
+    if let Some(sticky) = ctx.keys.pending_sticky_char() {
+        let pos = preedit_cursor_byte_pos(&ctx.ctx).min(preedit.len());
+        if preedit.is_char_boundary(pos) {
+            preedit.insert(pos, sticky);
+        } else {
+            preedit.push(sticky);
+        }
+    }
+    preedit
 }
 
 /// Gets the cursor position within the preedit
@@ -1782,33 +1795,42 @@ pub unsafe extern "C" fn sekka_context_select_candidate(ctx: *mut SekkaContextFf
     }
     let _ = catch_unwind(std::panic::AssertUnwindSafe(|| {
         let ctx = unsafe { &mut *ctx };
-        let active = ctx.ctx.active_mut();
-        // `next_candidate` / `prev_candidate` return without doing anything when
-        // `state != Selecting`. Entering the loop below with a non-empty candidate
-        // list while `state != Selecting` would therefore leave `candidate_index`
-        // frozen forever and freeze all of fcitx5 (01.2-REVIEW WR-02). Unless this
-        // invariant is written into the code, it will be hit the moment the C++ side
-        // starts calling this function for click selection in the candidate window.
-        if active.state() != ConversionState::Selecting {
-            return;
-        }
-        let count = active.get_candidates().len() as i32;
-        if index >= count {
-            return;
-        }
-        // A second brake. `next_candidate` / `prev_candidate` wrap around at the end
-        // and the start, so any target index is reached in at most `count` steps.
-        // Even if the guard above is broken later, this loop always terminates.
-        let mut steps_left = count;
-        while active.get_candidate_index() != index && steps_left > 0 {
-            if active.get_candidate_index() < index {
-                active.next_candidate();
-            } else {
-                active.prev_candidate();
-            }
-            steps_left -= 1;
-        }
+        select_candidate_at(ctx, index);
     }));
+}
+
+/// The body of `sekka_context_select_candidate` (`index` is not negative)
+///
+/// Returns false, changing nothing, when the innermost step is not reselecting
+/// or `index` is past its last candidate; true otherwise.
+fn select_candidate_at(ctx: &mut SekkaContextFfi, index: c_int) -> bool {
+    let active = ctx.ctx.active_mut();
+    // `next_candidate` / `prev_candidate` return without doing anything when
+    // `state != Selecting`. Entering the loop below with a non-empty candidate
+    // list while `state != Selecting` would therefore leave `candidate_index`
+    // frozen forever and freeze all of fcitx5 (01.2-REVIEW WR-02). Unless this
+    // invariant is written into the code, it will be hit the moment the C++ side
+    // starts calling this function for click selection in the candidate window.
+    if active.state() != ConversionState::Selecting {
+        return false;
+    }
+    let count = active.get_candidates().len() as i32;
+    if index >= count {
+        return false;
+    }
+    // A second brake. `next_candidate` / `prev_candidate` wrap around at the end
+    // and the start, so any target index is reached in at most `count` steps.
+    // Even if the guard above is broken later, this loop always terminates.
+    let mut steps_left = count;
+    while active.get_candidate_index() != index && steps_left > 0 {
+        if active.get_candidate_index() < index {
+            active.next_candidate();
+        } else {
+            active.prev_candidate();
+        }
+        steps_left -= 1;
+    }
+    true
 }
 
 /// Commits, in place, the selected candidate or the candidate shown in the preedit
@@ -2428,6 +2450,456 @@ pub unsafe extern "C" fn sekka_keysym_from_windows_key(
 }
 
 // ---------------------------------------------------------------------------
+// Candidate pages, labels, key settings and the preedit state
+// ---------------------------------------------------------------------------
+
+/// `sekka_context_get_preedit_state`: the preedit is empty
+pub const SEKKA_PREEDIT_EMPTY: c_int = 0;
+/// `sekka_context_get_preedit_state`: the preedit is being typed (romaji, kana
+/// or a hint not yet converted)
+pub const SEKKA_PREEDIT_INPUT: c_int = 1;
+/// `sekka_context_get_preedit_state`: the preedit is a conversion result (the
+/// staged first candidate, or the selected candidate while reselecting)
+pub const SEKKA_PREEDIT_CONVERTED: c_int = 2;
+
+/// The page of the open candidate window, worked out the way fcitx5-sekka's
+/// candidate list did it
+struct PageView {
+    /// The index of the first candidate on the page
+    start: usize,
+    /// The number of candidates on the page
+    count: usize,
+    /// The number of candidates in the window
+    total: usize,
+    /// The page size (the number of selection keys)
+    size: usize,
+}
+
+/// The page holding the selected candidate of the innermost step, or `None`
+/// when its candidate window is closed (no candidates)
+fn page_view(ctx: &SekkaContextFfi) -> Option<PageView> {
+    let active = ctx.ctx.active();
+    let total = active.get_candidates().len();
+    let size = active.page_size();
+    if total == 0 || size == 0 {
+        return None;
+    }
+    let index = active.get_candidate_index();
+    let start = if index >= 0 {
+        (index as usize / size) * size
+    } else {
+        0
+    };
+    let count = size.min(total.saturating_sub(start));
+    Some(PageView {
+        start,
+        count,
+        total,
+        size,
+    })
+}
+
+/// Selects candidate `index` of the open window, as `sekka_context_select_candidate`
+/// does; 1 when it was selected, 0 (nothing changes) otherwise
+fn select_page_head(ctx: &mut SekkaContextFfi, index: usize) -> c_int {
+    match c_int::try_from(index) {
+        Ok(index) if select_candidate_at(ctx, index) => 1,
+        _ => 0,
+    }
+}
+
+/// Tells whether the preedit is empty, being typed, or a conversion result
+///
+/// For a frontend that styles the preedit by its state (the display attributes
+/// of TSF).
+///
+/// - `SEKKA_PREEDIT_EMPTY` (0) when `sekka_context_get_preedit` is empty.
+/// - `SEKKA_PREEDIT_CONVERTED` (2) when the first candidate is staged in the
+///   preedit (after Ctrl-J, and again after Esc or Ctrl-G back out of
+///   reselection) or while reselecting (the candidate window is open).
+/// - `SEKKA_PREEDIT_INPUT` (1) otherwise: romaji being typed, including a hint
+///   (`Kandou;ai`) before it is converted.
+///
+/// While registering a word, the preedit is the word being assembled
+/// (`sekka_context_get_preedit`) and the state follows the innermost step:
+/// `SEKKA_PREEDIT_CONVERTED` while that step stages a candidate or reselects,
+/// otherwise `SEKKA_PREEDIT_INPUT` for a non-empty word and
+/// `SEKKA_PREEDIT_EMPTY` for an empty one.
+///
+/// # Returns
+/// One of the three values above. `SEKKA_PREEDIT_EMPTY` for a NULL pointer or
+/// on panic.
+///
+/// # Safety
+/// `ctx` must be NULL or an unfreed pointer returned by `sekka_context_new`.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_context_get_preedit_state(ctx: *mut SekkaContextFfi) -> c_int {
+    if ctx.is_null() {
+        return SEKKA_PREEDIT_EMPTY;
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = unsafe { &*ctx };
+        if preedit_text(ctx).is_empty() {
+            return SEKKA_PREEDIT_EMPTY;
+        }
+        let active = ctx.ctx.active();
+        if active.has_staged_candidate() || !active.get_candidates().is_empty() {
+            SEKKA_PREEDIT_CONVERTED
+        } else {
+            SEKKA_PREEDIT_INPUT
+        }
+    }))
+    .unwrap_or(SEKKA_PREEDIT_EMPTY)
+}
+
+/// Returns the index of the first candidate on the page of the candidate window
+///
+/// The page is the one holding the selected candidate: `(index / k) * k`, where
+/// `index` is `sekka_context_get_candidate_index` and `k` the number of
+/// selection keys (`sekka_context_set_selection_keys`); 0 when nothing is
+/// selected. Like the other candidate functions, follows the innermost step
+/// while registering a word.
+///
+/// # Returns
+/// The index, or -1 when the candidate window is closed
+/// (`sekka_context_get_candidate_count` is 0), for a NULL pointer or on panic.
+///
+/// # Safety
+/// `ctx` must be NULL or an unfreed pointer returned by `sekka_context_new`.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_context_get_page_start(ctx: *mut SekkaContextFfi) -> c_int {
+    if ctx.is_null() {
+        return -1;
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = unsafe { &*ctx };
+        page_view(ctx).map_or(-1, |page| page.start as c_int)
+    }))
+    .unwrap_or(-1)
+}
+
+/// Returns the number of candidates on the page of the candidate window
+///
+/// `min(k, n - page_start)`, where `k` is the number of selection keys, `n`
+/// `sekka_context_get_candidate_count` and `page_start`
+/// `sekka_context_get_page_start`: `k` except on a last page that is not full.
+///
+/// # Returns
+/// The number, or 0 when the candidate window is closed, for a NULL pointer or
+/// on panic.
+///
+/// # Safety
+/// `ctx` must be NULL or an unfreed pointer returned by `sekka_context_new`.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_context_get_page_candidate_count(
+    ctx: *mut SekkaContextFfi,
+) -> c_int {
+    if ctx.is_null() {
+        return 0;
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = unsafe { &*ctx };
+        page_view(ctx).map_or(0, |page| page.count as c_int)
+    }))
+    .unwrap_or(0)
+}
+
+/// Returns the number of pages of the candidate window
+///
+/// `(n + k - 1) / k`, where `n` is `sekka_context_get_candidate_count` and `k`
+/// the number of selection keys.
+///
+/// # Returns
+/// The number, or 0 when the candidate window is closed, for a NULL pointer or
+/// on panic.
+///
+/// # Safety
+/// `ctx` must be NULL or an unfreed pointer returned by `sekka_context_new`.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_context_get_page_count(ctx: *mut SekkaContextFfi) -> c_int {
+    if ctx.is_null() {
+        return 0;
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = unsafe { &*ctx };
+        page_view(ctx).map_or(0, |page| {
+            ((page.total + page.size - 1) / page.size) as c_int
+        })
+    }))
+    .unwrap_or(0)
+}
+
+/// Returns the page of the candidate window being shown, counted from 0
+///
+/// `page_start / k`, where `page_start` is `sekka_context_get_page_start` and
+/// `k` the number of selection keys.
+///
+/// # Returns
+/// The page, or -1 when the candidate window is closed, for a NULL pointer or
+/// on panic.
+///
+/// # Safety
+/// `ctx` must be NULL or an unfreed pointer returned by `sekka_context_new`.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_context_get_current_page(ctx: *mut SekkaContextFfi) -> c_int {
+    if ctx.is_null() {
+        return -1;
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = unsafe { &*ctx };
+        page_view(ctx).map_or(-1, |page| (page.start / page.size) as c_int)
+    }))
+    .unwrap_or(-1)
+}
+
+/// Returns the label of a position on the page of the candidate window
+///
+/// The selection key at `position` followed by `". "` (fcitx5's
+/// `CommonCandidateList::setSelectionKey` form): with the default keys
+/// `asdfjkl`, position 0 is `"a. "` and position 6 is `"l. "`. Pressing that
+/// key commits the candidate at that position.
+///
+/// The caller is responsible for freeing the returned pointer with
+/// `sekka_free_string`.
+///
+/// # Returns
+/// The label for `0 <= position < sekka_context_get_page_candidate_count`.
+/// NULL for any other position, when the candidate window is closed, for a
+/// NULL pointer or on panic.
+///
+/// # Safety
+/// `ctx` must be NULL or an unfreed pointer returned by `sekka_context_new`.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_context_get_page_label(
+    ctx: *mut SekkaContextFfi,
+    position: c_int,
+) -> *mut c_char {
+    if ctx.is_null() || position < 0 {
+        return ptr::null_mut();
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = unsafe { &*ctx };
+        let position = position as usize;
+        match page_view(ctx) {
+            Some(page) if position < page.count => {
+                let key = ctx.ctx.active().selection_keys()[position];
+                match CString::new(format!("{}. ", key)) {
+                    Ok(cstr) => cstr.into_raw(),
+                    Err(_) => ptr::null_mut(),
+                }
+            }
+            _ => ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Moves the candidate window to the next page (a page button or the wheel of
+/// the candidate window)
+///
+/// Selects the first candidate of the next page, the same way as
+/// `sekka_context_select_candidate`. Nothing is committed.
+///
+/// # Returns
+/// 1 when the page moved. 0, changing nothing, on the last page, when the
+/// candidate window is closed, for a NULL pointer or on panic.
+///
+/// # Safety
+/// `ctx` must be NULL or an unfreed pointer returned by `sekka_context_new`.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_context_next_page(ctx: *mut SekkaContextFfi) -> c_int {
+    if ctx.is_null() {
+        return 0;
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = unsafe { &mut *ctx };
+        match page_view(ctx) {
+            Some(page) if page.start + page.size < page.total => {
+                select_page_head(ctx, page.start + page.size)
+            }
+            _ => 0,
+        }
+    }))
+    .unwrap_or(0)
+}
+
+/// Moves the candidate window to the previous page
+///
+/// Selects the first candidate of the previous page, the same way as
+/// `sekka_context_select_candidate`. Nothing is committed.
+///
+/// # Returns
+/// 1 when the page moved. 0, changing nothing, on the first page, when the
+/// candidate window is closed, for a NULL pointer or on panic.
+///
+/// # Safety
+/// `ctx` must be NULL or an unfreed pointer returned by `sekka_context_new`.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_context_prev_page(ctx: *mut SekkaContextFfi) -> c_int {
+    if ctx.is_null() {
+        return 0;
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = unsafe { &mut *ctx };
+        match page_view(ctx) {
+            Some(page) if page.start > 0 => select_page_head(ctx, page.start - page.size),
+            _ => 0,
+        }
+    }))
+    .unwrap_or(0)
+}
+
+/// Moves the candidate window to a page, counted from 0
+///
+/// Selects candidate `page * k` (`k` the number of selection keys), the same
+/// way as `sekka_context_select_candidate`. Nothing is committed.
+///
+/// # Returns
+/// 1 when `0 <= page * k < n` (`n` is `sekka_context_get_candidate_count`) and
+/// the page was selected. 0, changing nothing, for any other page, when the
+/// candidate window is closed, for a NULL pointer or on panic.
+///
+/// # Safety
+/// `ctx` must be NULL or an unfreed pointer returned by `sekka_context_new`.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_context_select_page(
+    ctx: *mut SekkaContextFfi,
+    page: c_int,
+) -> c_int {
+    if ctx.is_null() || page < 0 {
+        return 0;
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = unsafe { &mut *ctx };
+        let Some(view) = page_view(ctx) else {
+            return 0;
+        };
+        match (page as usize).checked_mul(view.size) {
+            Some(start) if start < view.total => select_page_head(ctx, start),
+            _ => 0,
+        }
+    }))
+    .unwrap_or(0)
+}
+
+/// Turns SandS on or off, leaving every other key setting as it is
+///
+/// Only SandS changes: the sticky shift key, the hint key and whether an
+/// unmodified Space is a trigger key (as `sekka_context_set_trigger_keys` or
+/// `sekka_context_set_key_options` last set it) stay, so the order of the calls
+/// does not matter. A held Space and a pending sticky key are dropped, as by
+/// `sekka_context_set_key_options`. A new context starts with SandS off.
+///
+/// # Arguments
+/// * `ctx` - pointer to the input context
+/// * `enabled` - non-zero turns SandS on
+///
+/// # Returns
+/// 1 when applied. 0 for a NULL pointer or on panic.
+///
+/// # Safety
+/// `ctx` must be NULL or an unfreed pointer returned by `sekka_context_new`.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_context_set_sands(
+    ctx: *mut SekkaContextFfi,
+    enabled: c_int,
+) -> c_int {
+    if ctx.is_null() {
+        return 0;
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = unsafe { &mut *ctx };
+        ctx.keys.set_sands(enabled != 0);
+        1
+    }))
+    .unwrap_or(0)
+}
+
+/// Sets the sticky shift key from a key and its modifiers, leaving SandS and
+/// the trigger keys as they are
+///
+/// # Arguments
+/// * `ctx` - pointer to the input context
+/// * `keysym` - 0 disables sticky shift; otherwise the keysym of the key,
+///   accepted as by the `sticky_keysym` of `sekka_context_set_key_options`
+/// * `modifiers` - the modifiers of the configured key (Shift `0x1`, Ctrl
+///   `0x4`, Alt `0x8`, Super `0x40`); a key with any modifier is not a single
+///   printable symbol and is not accepted
+///
+/// SandS and whether Space is a trigger key do not change. A held Space and a
+/// pending sticky key are dropped. A hint key equal to the sticky shift key is
+/// not in effect (sticky shift keeps the key), as with
+/// `sekka_context_set_key_options`.
+///
+/// # Returns
+/// 1 when the key was applied (0 included). 0 when `modifiers` is not 0 or the
+/// keysym is not accepted: sticky shift is then disabled. 0 for a NULL pointer
+/// or on panic.
+///
+/// # Safety
+/// `ctx` must be NULL or an unfreed pointer returned by `sekka_context_new`.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_context_set_sticky_key(
+    ctx: *mut SekkaContextFfi,
+    keysym: u32,
+    modifiers: u32,
+) -> c_int {
+    if ctx.is_null() {
+        return 0;
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = unsafe { &mut *ctx };
+        let applied = if modifiers != 0 {
+            ctx.keys.set_sticky_keysym(0);
+            false
+        } else {
+            ctx.keys.set_sticky_keysym(keysym)
+        };
+        ctx.apply_hint_key();
+        if applied {
+            1
+        } else {
+            0
+        }
+    }))
+    .unwrap_or(0)
+}
+
+/// Sets the hint key from a key and its modifiers
+///
+/// The same as `sekka_context_set_hint_key(ctx, keysym)` when `modifiers` is
+/// 0. A key with any modifier (Shift `0x1`, Ctrl `0x4`, Alt `0x8`, Super
+/// `0x40`) is not a single printable symbol: it is not accepted and hints are
+/// turned off.
+///
+/// # Returns
+/// What `sekka_context_set_hint_key` returns when `modifiers` is 0; otherwise
+/// 0. 0 for a NULL pointer or on panic.
+///
+/// # Safety
+/// `ctx` must be NULL or an unfreed pointer returned by `sekka_context_new`.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_context_set_hint_key_with_modifiers(
+    ctx: *mut SekkaContextFfi,
+    keysym: u32,
+    modifiers: u32,
+) -> c_int {
+    if ctx.is_null() {
+        return 0;
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = unsafe { &mut *ctx };
+        if modifiers != 0 {
+            set_hint_keysym(ctx, 0);
+            0
+        } else {
+            set_hint_keysym(ctx, keysym)
+        }
+    }))
+    .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -2436,6 +2908,7 @@ mod tests {
     use super::*;
     use crate::dictionary::dict_format;
     use crate::dictionary::DictEntry;
+    use crate::key_options::KeyOptions;
     use std::collections::BTreeMap;
     use std::ffi::CStr;
 
@@ -10080,6 +10553,526 @@ mod tests {
             assert_eq!(preedit_string(ctx), "漢字");
             sekka_context_free(ctx);
             free_handles(handles);
+        }
+    }
+
+    // === M024: candidate pages, labels, key settings and the preedit state ===
+
+    /// What the page functions return: (page start, candidates on the page,
+    /// page count, current page)
+    unsafe fn page_of(ctx: *mut SekkaContextFfi) -> (c_int, c_int, c_int, c_int) {
+        unsafe {
+            (
+                sekka_context_get_page_start(ctx),
+                sekka_context_get_page_candidate_count(ctx),
+                sekka_context_get_page_count(ctx),
+                sekka_context_get_current_page(ctx),
+            )
+        }
+    }
+
+    /// `sekka_context_get_page_label` as a `String` (`None` for NULL)
+    unsafe fn page_label(ctx: *mut SekkaContextFfi, position: c_int) -> Option<String> {
+        unsafe {
+            let ptr = sekka_context_get_page_label(ctx, position);
+            if ptr.is_null() {
+                None
+            } else {
+                let s = CStr::from_ptr(ptr).to_str().unwrap().to_string();
+                sekka_free_string(ptr);
+                Some(s)
+            }
+        }
+    }
+
+    /// Every label of the shown page
+    unsafe fn page_labels(ctx: *mut SekkaContextFfi) -> Vec<String> {
+        unsafe {
+            let count = sekka_context_get_page_candidate_count(ctx);
+            (0..count)
+                .map(|i| page_label(ctx, i).expect("a label for every candidate"))
+                .collect()
+        }
+    }
+
+    /// fcitx5-sekka's `SekkaCandidateList` (`sekkacandidatelist.cpp`): the
+    /// constructor's `(index / size) * size`, `loadCandidates`'
+    /// `min(size, total - start)`, `totalPages` and `currentPage`
+    fn candidate_list_formula(total: i32, index: i32, size: i32) -> (i32, i32, i32, i32) {
+        if total == 0 {
+            return (-1, 0, 0, -1);
+        }
+        let start = if index >= 0 { (index / size) * size } else { 0 };
+        let count = size.min(total - start).max(0);
+        let pages = (total + size - 1) / size;
+        (start, count, pages, start / size)
+    }
+
+    /// Checks the page functions and the labels against the formula for the
+    /// current state of `ctx`
+    unsafe fn assert_page_matches_formula(ctx: *mut SekkaContextFfi, keys: &str) {
+        unsafe {
+            let total = sekka_context_get_candidate_count(ctx);
+            let index = sekka_context_get_candidate_index(ctx);
+            let size = keys.chars().count() as i32;
+            let expected = candidate_list_formula(total, index, size);
+            assert_eq!(page_of(ctx), expected, "total {} index {}", total, index);
+            let labels: Vec<String> = keys
+                .chars()
+                .take(expected.1 as usize)
+                .map(|k| format!("{}. ", k))
+                .collect();
+            assert_eq!(page_labels(ctx), labels, "total {} index {}", total, index);
+            assert_eq!(page_label(ctx, expected.1), None);
+            assert_eq!(page_label(ctx, -1), None);
+            assert_eq!(page_label(ctx, size), None);
+        }
+    }
+
+    /// `count` dictionary words for かんじ
+    fn kanji_words(count: usize) -> Vec<DictEntry> {
+        (0..count)
+            .map(|i| DictEntry::new(format!("語{}", i)))
+            .collect()
+    }
+
+    /// Opens the `Kanji` window on a dictionary of `words` words, checks that
+    /// it holds `total` candidates and walks every candidate, checking the page
+    /// functions at each
+    unsafe fn walk_kanji_window(words: usize, total: i32, keys: &str) {
+        unsafe {
+            let handles = context_with_real_dicts(&[("かんじ", kanji_words(words))]);
+            let ctx = handles.ctx;
+            let keys_c = CString::new(keys).unwrap();
+            assert_eq!(sekka_context_set_selection_keys(ctx, keys_c.as_ptr()), 1);
+            open_kanji_window(ctx);
+            assert_eq!(sekka_context_get_candidate_count(ctx), total);
+            for index in 0..total {
+                sekka_context_select_candidate(ctx, index);
+                assert_eq!(sekka_context_get_candidate_index(ctx), index);
+                assert_page_matches_formula(ctx, keys);
+            }
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn e1_page_functions_follow_the_candidate_list_formula() {
+        // SC1, E1 (held-out): 0, 1, 7, 8, 14 and 15 candidates and the last page
+        unsafe {
+            // 0: nothing typed, typing, and the staged first candidate.
+            let ctx = sekka_context_new();
+            assert_page_matches_formula(ctx, "asdfjkl");
+            for ch in "Ka".chars() {
+                sekka_context_process_key_event(ctx, ch as u32, 0, 0);
+            }
+            assert_page_matches_formula(ctx, "asdfjkl");
+            sekka_context_trigger(ctx);
+            assert_eq!(sekka_context_get_candidate_count(ctx), 0);
+            assert_eq!(page_of(ctx), (-1, 0, 0, -1));
+            assert_eq!(page_label(ctx, 0), None);
+            sekka_context_free(ctx);
+
+            // 1: a hint narrows `Kandou;aida` to 間道 alone.
+            let handles = hint_context(SEMI, OFF, true);
+            let ctx = handles.ctx;
+            run_events(ctx, &hint_keys("Kandou;aida^^"));
+            assert_eq!(window_candidates(ctx), vec!["間道".to_string()]);
+            assert_page_matches_formula(ctx, "asdfjkl");
+            assert_eq!(page_of(ctx), (0, 1, 1, 0));
+            assert_eq!(page_labels(ctx), vec!["a. ".to_string()]);
+            free_handles(handles);
+
+            // 7, 8, 14 and 15 (the dictionary words plus four kana and
+            // alphabet candidates), every page and every last page.
+            for (words, total) in [(3, 7), (4, 8), (10, 14), (11, 15)] {
+                walk_kanji_window(words, total, "asdfjkl");
+            }
+            // Ten selection keys: ten candidates a page by the same formula.
+            for (words, total) in [(3, 7), (11, 15)] {
+                walk_kanji_window(words, total, "1234567890");
+            }
+
+            // The last page of 15 holds one candidate and one label.
+            let handles = context_with_real_dicts(&[("かんじ", kanji_words(11))]);
+            let ctx = handles.ctx;
+            open_kanji_window(ctx);
+            sekka_context_select_candidate(ctx, 14);
+            assert_eq!(page_of(ctx), (14, 1, 3, 2));
+            assert_eq!(page_labels(ctx), vec!["a. ".to_string()]);
+            assert_eq!(page_label(ctx, 1), None);
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn page_functions_after_kanji_and_two_ctrl_j() {
+        // SC1 (the page and the labels)
+        unsafe {
+            let handles = context_with_real_dicts(&paging_dict_entries());
+            let ctx = handles.ctx;
+            let all = open_kanji_window(ctx);
+            let total = all.len() as c_int;
+            assert_eq!(total, 16);
+            assert_eq!(sekka_context_get_candidate_index(ctx), 0);
+            assert_eq!(page_of(ctx), (0, 7.min(total), 3, 0));
+            assert_eq!(
+                page_labels(ctx),
+                ["a. ", "s. ", "d. ", "f. ", "j. ", "k. ", "l. "]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
+            );
+
+            // Ctrl-N moves to the head of the next page, Ctrl-P to the head of
+            // the previous one; the page functions follow the selection.
+            assert_eq!(
+                sekka_context_process_key_event(ctx, b'N' as u32, CTRL, 0),
+                1
+            );
+            assert_eq!(sekka_context_get_candidate_index(ctx), 7);
+            assert_eq!(page_of(ctx), (7, 7, 3, 1));
+            assert_eq!(
+                sekka_context_process_key_event(ctx, b'N' as u32, CTRL, 0),
+                1
+            );
+            assert_eq!(sekka_context_get_candidate_index(ctx), 14);
+            assert_eq!(page_of(ctx), (14, 2, 3, 2));
+            assert_eq!(page_labels(ctx), vec!["a. ".to_string(), "s. ".to_string()]);
+            assert_eq!(
+                sekka_context_process_key_event(ctx, b'P' as u32, CTRL, 0),
+                1
+            );
+            assert_eq!(sekka_context_get_candidate_index(ctx), 7);
+            assert_eq!(page_of(ctx), (7, 7, 3, 1));
+            assert_page_matches_formula(ctx, "asdfjkl");
+
+            // A label key picks from the page the functions report.
+            assert_eq!(sekka_context_process_key_event(ctx, b's' as u32, 0, 0), 1);
+            assert_eq!(take_output(ctx), Some(all[8].clone()));
+            assert_eq!(page_of(ctx), (-1, 0, 0, -1));
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn e13_ui_page_moves_stop_at_the_first_and_last_page() {
+        // SC7, E13 (held-out): fcitx5-sekka's `prev`/`next`/`setPage` do
+        // nothing past the ends and move the selection to the head of the page
+        // otherwise, committing nothing.
+        unsafe {
+            let handles = context_with_real_dicts(&paging_dict_entries());
+            let ctx = handles.ctx;
+
+            // Closed window: nothing moves.
+            assert_eq!(sekka_context_next_page(ctx), 0);
+            assert_eq!(sekka_context_prev_page(ctx), 0);
+            assert_eq!(sekka_context_select_page(ctx, 0), 0);
+
+            let all = open_kanji_window(ctx);
+            let unchanged = |ctx: *mut SekkaContextFfi, index: c_int| {
+                assert_eq!(sekka_context_get_candidate_index(ctx), index);
+                assert_eq!(window_candidates(ctx), all);
+                assert_eq!(preedit_string(ctx), all[index as usize]);
+                assert!(sekka_context_poll_output(ctx).is_null());
+            };
+
+            // The first page has no previous page.
+            assert_eq!(sekka_context_prev_page(ctx), 0);
+            unchanged(ctx, 0);
+
+            // Next page: the head of the page is selected, nothing committed.
+            sekka_context_select_candidate(ctx, 3);
+            assert_eq!(sekka_context_next_page(ctx), 1);
+            unchanged(ctx, 7);
+            assert_eq!(page_of(ctx), (7, 7, 3, 1));
+            assert_eq!(sekka_context_next_page(ctx), 1);
+            unchanged(ctx, 14);
+
+            // The last page has no next page.
+            sekka_context_select_candidate(ctx, 15);
+            assert_eq!(sekka_context_next_page(ctx), 0);
+            unchanged(ctx, 15);
+
+            assert_eq!(sekka_context_prev_page(ctx), 1);
+            unchanged(ctx, 7);
+            assert_eq!(sekka_context_prev_page(ctx), 1);
+            unchanged(ctx, 0);
+
+            // A page by number; out of range changes nothing.
+            assert_eq!(sekka_context_select_page(ctx, 2), 1);
+            unchanged(ctx, 14);
+            for page in [3, -1, c_int::MAX] {
+                assert_eq!(sekka_context_select_page(ctx, page), 0, "{}", page);
+                unchanged(ctx, 14);
+            }
+            assert_eq!(sekka_context_select_page(ctx, 0), 1);
+            unchanged(ctx, 0);
+            assert_eq!(sekka_context_get_candidate_count(ctx), all.len() as c_int);
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn e12_sticky_and_hint_keys_with_modifiers_are_turned_off() {
+        // SC7, E12 (held-out), B4
+        unsafe {
+            let events = word_events("a;kanji");
+            let with_sticky = run_with(STICKY, &events);
+            let without = run_with(OFF, &events);
+            assert_ne!(with_sticky, without);
+
+            // Ctrl+; and Shift+; are not accepted: sticky shift is off.
+            for modifiers in [CTRL, SHIFT, 0x8, 0x40] {
+                let ctx = sekka_context_new();
+                assert_eq!(sekka_context_set_key_options(ctx, 1, SEMI, 1), 1);
+                assert_eq!(sekka_context_set_sticky_key(ctx, SEMI, modifiers), 0);
+                assert_eq!(
+                    (&*ctx).keys.options(),
+                    KeyOptions {
+                        sands_enabled: true,
+                        sticky_keysym: 0,
+                        space_is_trigger: true
+                    }
+                );
+                assert_eq!(sekka_context_set_key_options(ctx, 0, 0, 0), 1);
+                assert_eq!(sekka_context_set_sticky_key(ctx, SEMI, modifiers), 0);
+                assert_eq!(run_events(ctx, &events), without, "{:#x}", modifiers);
+                sekka_context_free(ctx);
+            }
+
+            // An unmodified ; is accepted and works; SandS and the trigger stay.
+            let ctx = sekka_context_new();
+            assert_eq!(sekka_context_set_key_options(ctx, 1, 0, 1), 1);
+            assert_eq!(sekka_context_set_sticky_key(ctx, SEMI, 0), 1);
+            assert_eq!(
+                (&*ctx).keys.options(),
+                KeyOptions {
+                    sands_enabled: true,
+                    sticky_keysym: SEMI,
+                    space_is_trigger: true
+                }
+            );
+            assert_eq!(sekka_context_set_sands(ctx, 0), 1);
+            assert_eq!(run_events(ctx, &events), with_sticky);
+            // A key the sticky shift does not accept turns it off; 0 is accepted.
+            assert_eq!(sekka_context_set_sticky_key(ctx, b'a' as u32, 0), 0);
+            assert_eq!((&*ctx).keys.options().sticky_keysym, 0);
+            assert_eq!(sekka_context_set_sticky_key(ctx, 0, 0), 1);
+            sekka_context_free(ctx);
+
+            // The hint key: Ctrl+; is not accepted and hints are off.
+            let handles = context_with_real_dicts(&hint_dict_entries());
+            let ctx = handles.ctx;
+            assert_eq!((&*ctx).ctx.hint_key(), None);
+            let narrowed = vec!["間道".to_string()];
+            assert_eq!(sekka_context_set_hint_key_with_modifiers(ctx, SEMI, 0), 1);
+            for modifiers in [CTRL, SHIFT] {
+                assert_eq!(
+                    sekka_context_set_hint_key_with_modifiers(ctx, SEMI, modifiers),
+                    0
+                );
+                assert_eq!((&*ctx).ctx.hint_key(), None);
+                run_events(ctx, &hint_keys("Kandou;aida^^"));
+                assert_ne!(window_candidates(ctx), narrowed);
+                sekka_context_reset(ctx);
+            }
+            // An unmodified ; is accepted and narrows.
+            assert_eq!(sekka_context_set_hint_key_with_modifiers(ctx, SEMI, 0), 1);
+            assert_eq!((&*ctx).ctx.hint_key(), Some(';'));
+            run_events(ctx, &hint_keys("Kandou;aida^^"));
+            assert_eq!(window_candidates(ctx), narrowed);
+            sekka_context_reset(ctx);
+            // Unmodified, it is `sekka_context_set_hint_key`: a letter is refused.
+            assert_eq!(
+                sekka_context_set_hint_key_with_modifiers(ctx, b'a' as u32, 0),
+                0
+            );
+            assert_eq!((&*ctx).ctx.hint_key(), None);
+            assert_eq!(sekka_context_set_hint_key_with_modifiers(ctx, 0, 0), 1);
+            // Sticky shift keeps a key equal to the hint key, whichever is set last.
+            assert_eq!(sekka_context_set_hint_key_with_modifiers(ctx, SEMI, 0), 1);
+            assert_eq!(sekka_context_set_sticky_key(ctx, SEMI, 0), 1);
+            assert_eq!((&*ctx).ctx.hint_key(), None);
+            assert_eq!(sekka_context_set_sticky_key(ctx, 0, 0), 1);
+            assert_eq!((&*ctx).ctx.hint_key(), Some(';'));
+            free_handles(handles);
+        }
+    }
+
+    /// Types `Kanji` with `sekka_context_handle_key`, then presses and releases
+    /// Space alone, and returns the preedit and what was committed
+    unsafe fn kanji_then_space_tap(ctx: *mut SekkaContextFfi) -> (String, String) {
+        unsafe {
+            for ch in "Kanji".chars() {
+                assert_eq!(sekka_context_handle_key(ctx, ch as u32, 0, 0), 1);
+            }
+            assert_eq!(sekka_context_handle_key(ctx, SPACE, 0, 0), 1);
+            sekka_context_handle_key(ctx, SPACE, 0, 1);
+            let mut output = String::new();
+            while let Some(out) = take_output(ctx) {
+                output.push_str(&out);
+            }
+            (preedit_string(ctx), output)
+        }
+    }
+
+    #[test]
+    fn sands_trigger_order_does_not_change_a_space_tap() {
+        // wave-1 blocker (2): SandS and the trigger keys in either order
+        unsafe {
+            let with_space: [u32; 4] = [0x6A, CTRL, SPACE, 0];
+            let without_space: [u32; 2] = [0x6A, CTRL];
+            for sands_first in [false, true] {
+                for space in [true, false] {
+                    let handles = context_with_real_dicts(&[(
+                        "かんじ",
+                        vec![DictEntry::new("漢字"), DictEntry::new("幹事")],
+                    )]);
+                    let ctx = handles.ctx;
+                    let keys: &[u32] = if space { &with_space } else { &without_space };
+                    if sands_first {
+                        assert_eq!(sekka_context_set_sands(ctx, 1), 1);
+                    }
+                    assert_eq!(
+                        sekka_context_set_trigger_keys(ctx, keys.as_ptr(), keys.len() / 2),
+                        1
+                    );
+                    if !sands_first {
+                        assert_eq!(sekka_context_set_sands(ctx, 1), 1);
+                    }
+                    let options = (&*ctx).keys.options();
+                    assert!(options.sands_enabled);
+                    assert_eq!(options.space_is_trigger, space);
+                    let (preedit, output) = kanji_then_space_tap(ctx);
+                    if space {
+                        assert_eq!((preedit.as_str(), output.as_str()), ("漢字", ""));
+                    } else {
+                        // Not a trigger: a plain Space, which commits the romaji with it.
+                        assert_eq!((preedit.as_str(), output.as_str()), ("", "Kanji "));
+                    }
+                    free_handles(handles);
+                }
+            }
+        }
+    }
+
+    /// `sekka_context_get_preedit_state` after running `events`
+    unsafe fn state_after(ctx: *mut SekkaContextFfi, events: &[Ev]) -> c_int {
+        unsafe {
+            run_events(ctx, events);
+            sekka_context_get_preedit_state(ctx)
+        }
+    }
+
+    #[test]
+    fn preedit_state_follows_input_and_conversion() {
+        // wave-1 blocker (4): the boundaries of the preedit state
+        unsafe {
+            let handles = hint_context(SEMI, OFF, true);
+            let ctx = handles.ctx;
+            assert_eq!(sekka_context_get_preedit_state(ctx), SEKKA_PREEDIT_EMPTY);
+            assert_eq!(state_after(ctx, &word_events("Kan")), SEKKA_PREEDIT_INPUT);
+            assert_eq!(state_after(ctx, &word_events("dou")), SEKKA_PREEDIT_INPUT);
+            // The staged first candidate.
+            assert_eq!(state_after(ctx, &[Ev::T]), SEKKA_PREEDIT_CONVERTED);
+            assert_eq!(preedit_string(ctx), "感動");
+            // Reselecting, and Esc back to the staged candidate.
+            assert_eq!(state_after(ctx, &[Ev::T]), SEKKA_PREEDIT_CONVERTED);
+            assert_eq!(
+                state_after(ctx, &[Ev::P(b'N' as u32, CTRL)]),
+                SEKKA_PREEDIT_CONVERTED
+            );
+            assert_eq!(state_after(ctx, &[ESC]), SEKKA_PREEDIT_CONVERTED);
+            assert_eq!(preedit_string(ctx), "感動");
+            // Ctrl-G backs out of reselection the same way.
+            assert_eq!(state_after(ctx, &[Ev::T, CTRL_G]), SEKKA_PREEDIT_CONVERTED);
+            // Enter commits: the preedit is empty.
+            assert_eq!(state_after(ctx, &[Ev::P(RETURN, 0)]), SEKKA_PREEDIT_EMPTY);
+            sekka_context_reset(ctx);
+
+            // Romaji typed right after the staged candidate commits it and
+            // starts new input.
+            let after = state_after(ctx, &hint_keys("Kandou^ka"));
+            assert_eq!(after, SEKKA_PREEDIT_INPUT);
+            sekka_context_reset(ctx);
+
+            // A hint being typed before Ctrl-J is input.
+            assert_eq!(
+                state_after(ctx, &hint_keys("Kandou;ai")),
+                SEKKA_PREEDIT_INPUT
+            );
+            assert_eq!(state_after(ctx, &hint_keys("da^")), SEKKA_PREEDIT_CONVERTED);
+            assert_eq!(preedit_string(ctx), "間道");
+            sekka_context_reset(ctx);
+
+            // A hint typed after Ctrl-J (M021).
+            let after_hint = state_after(ctx, &hint_keys("Kandou^;ai"));
+            assert_eq!(after_hint, SEKKA_PREEDIT_INPUT, "{}", preedit_string(ctx));
+            assert_eq!(state_after(ctx, &hint_keys("da^")), SEKKA_PREEDIT_CONVERTED);
+            sekka_context_reset(ctx);
+            assert_eq!(sekka_context_get_preedit_state(ctx), SEKKA_PREEDIT_EMPTY);
+            free_handles(handles);
+
+            // A pending sticky key alone is input.
+            let ctx = sekka_context_new();
+            assert_eq!(sekka_context_set_sticky_key(ctx, SEMI, 0), 1);
+            assert_eq!(state_after(ctx, &[Ev::P(SEMI, 0)]), SEKKA_PREEDIT_INPUT);
+            sekka_context_free(ctx);
+        }
+    }
+
+    #[test]
+    fn preedit_state_while_registering_follows_the_innermost_step() {
+        // The value while registering a word (documented on the function)
+        unsafe {
+            let ctx = sekka_context_new();
+            run_events(ctx, &hint_keys("Ka^"));
+            assert_eq!(
+                sekka_context_get_preedit_state(ctx),
+                SEKKA_PREEDIT_CONVERTED
+            );
+            run_events(ctx, &[Ev::P(b'R' as u32, CTRL)]);
+            assert_eq!(sekka_context_is_registering(ctx), 1);
+            assert_eq!(preedit_string(ctx), "");
+            assert_eq!(sekka_context_get_preedit_state(ctx), SEKKA_PREEDIT_EMPTY);
+            assert_eq!(state_after(ctx, &word_events("Ki")), SEKKA_PREEDIT_INPUT);
+            assert_eq!(state_after(ctx, &[Ev::T]), SEKKA_PREEDIT_CONVERTED);
+            assert_eq!(state_after(ctx, &[Ev::T]), SEKKA_PREEDIT_CONVERTED);
+            assert!(sekka_context_get_page_count(ctx) > 0);
+            sekka_context_free(ctx);
+        }
+    }
+
+    #[test]
+    fn new_functions_on_a_null_context_return_their_defaults() {
+        unsafe {
+            let null = ptr::null_mut();
+            assert_eq!(sekka_context_get_preedit_state(null), SEKKA_PREEDIT_EMPTY);
+            assert_eq!(sekka_context_get_page_start(null), -1);
+            assert_eq!(sekka_context_get_page_candidate_count(null), 0);
+            assert_eq!(sekka_context_get_page_count(null), 0);
+            assert_eq!(sekka_context_get_current_page(null), -1);
+            assert!(sekka_context_get_page_label(null, 0).is_null());
+            assert_eq!(sekka_context_next_page(null), 0);
+            assert_eq!(sekka_context_prev_page(null), 0);
+            assert_eq!(sekka_context_select_page(null, 0), 0);
+            assert_eq!(sekka_context_set_sands(null, 1), 0);
+            assert_eq!(sekka_context_set_sticky_key(null, SEMI, 0), 0);
+            assert_eq!(sekka_context_set_hint_key_with_modifiers(null, SEMI, 0), 0);
+            assert_eq!(
+                (
+                    SEKKA_PREEDIT_EMPTY,
+                    SEKKA_PREEDIT_INPUT,
+                    SEKKA_PREEDIT_CONVERTED
+                ),
+                (0, 1, 2)
+            );
+            // N7: a new context still has no hint key and SandS off.
+            let ctx = sekka_context_new();
+            assert_eq!((&*ctx).ctx.hint_key(), None);
+            assert_eq!((&*ctx).keys.options(), KeyOptions::default());
+            sekka_context_free(ctx);
         }
     }
 }

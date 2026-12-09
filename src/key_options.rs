@@ -163,6 +163,28 @@ impl KeyState {
         self.options.space_is_trigger = space_is_trigger;
     }
 
+    /// Changes only whether SandS is enabled, and drops the held Space and the
+    /// pending sticky key
+    ///
+    /// The sticky shift key and whether Space is a trigger key stay as they are.
+    pub fn set_sands(&mut self, sands_enabled: bool) {
+        self.options.sands_enabled = sands_enabled;
+        self.clear();
+    }
+
+    /// Changes only the sticky shift key, and drops the held Space and the
+    /// pending sticky key
+    ///
+    /// Returns false when `sticky_keysym` is neither 0 nor a valid sticky key;
+    /// sticky shift is then disabled. SandS and whether Space is a trigger key
+    /// stay as they are.
+    pub fn set_sticky_keysym(&mut self, sticky_keysym: u32) -> bool {
+        let valid = sticky_keysym == 0 || is_valid_sticky_keysym(sticky_keysym);
+        self.options.sticky_keysym = if valid { sticky_keysym } else { 0 };
+        self.clear();
+        valid
+    }
+
     /// The current options
     pub fn options(&self) -> KeyOptions {
         self.options
@@ -624,5 +646,46 @@ mod tests {
         s.set_options(true, SEMI, false);
         assert_eq!(s.pending_sticky_char(), None);
         assert_eq!(s.release(0x20), ReleaseAction::Ignore);
+    }
+
+    #[test]
+    fn set_sands_changes_only_sands_and_drops_the_state() {
+        let mut s = KeyState::new();
+        s.set_options(false, SEMI, true);
+        s.press(SEMI, 0);
+        s.set_sands(true);
+        assert_eq!(
+            s.options(),
+            KeyOptions {
+                sands_enabled: true,
+                sticky_keysym: SEMI,
+                space_is_trigger: true
+            }
+        );
+        assert_eq!(s.pending_sticky_char(), None);
+        s.press(0x20, 0);
+        s.set_sands(true);
+        assert_eq!(s.release(0x20), ReleaseAction::Ignore);
+    }
+
+    #[test]
+    fn set_sticky_keysym_changes_only_the_sticky_key() {
+        let mut s = KeyState::new();
+        s.set_options(true, 0, true);
+        assert!(s.set_sticky_keysym(SEMI));
+        assert_eq!(
+            s.options(),
+            KeyOptions {
+                sands_enabled: true,
+                sticky_keysym: SEMI,
+                space_is_trigger: true
+            }
+        );
+        s.press(SEMI, 0);
+        assert!(!s.set_sticky_keysym(b'a' as u32));
+        assert_eq!(s.options().sticky_keysym, 0);
+        assert_eq!(s.pending_sticky_char(), None);
+        assert!(s.options().sands_enabled && s.options().space_is_trigger);
+        assert!(s.set_sticky_keysym(0));
     }
 }
