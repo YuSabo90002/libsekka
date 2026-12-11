@@ -12,6 +12,10 @@ int main(void) {
   SekkaContextFfi *ctx = sekka_context_new();
   SekkaDictionaryFfi *dict = sekka_user_dict_new(NULL, NULL);
   int status = SEKKA_DICT_OK + SEKKA_PREEDIT_EMPTY;
+  uint32_t keysym = 0;
+  uint32_t modifiers = 0;
+  status += sekka_key_from_string("Control+j", &keysym, &modifiers);
+  status += sekka_context_set_release_forward_as_text(ctx, 1);
   sekka_free_dictionary(dict);
   sekka_context_free(ctx);
   return status;

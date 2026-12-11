@@ -260,3 +260,271 @@ pub fn keysym_from_windows_key(
     }
     None
 }
+
+// ---------------------------------------------------------------------------
+// Key strings (the way fcitx5 writes a key)
+// ---------------------------------------------------------------------------
+
+/// The xkb names `key_from_string` reads, keysym by keysym
+///
+/// The first name of a keysym is the one fcitx5 writes; later ones are xkb
+/// aliases. The letters `a`-`z`, `A`-`Z` and the digits `0`-`9` are not listed:
+/// a name of one printable character is that character's keysym.
+const KEY_NAMES: &[(&str, u32)] = &[
+    // The fixed table of `fixed_keysym`
+    ("BackSpace", 0xFF08),
+    ("Tab", 0xFF09),
+    ("Return", 0xFF0D),
+    ("Escape", 0xFF1B),
+    ("Home", 0xFF50),
+    ("Left", 0xFF51),
+    ("Up", 0xFF52),
+    ("Right", 0xFF53),
+    ("Down", 0xFF54),
+    ("Prior", 0xFF55),
+    ("Page_Up", 0xFF55),
+    ("Next", 0xFF56),
+    ("Page_Down", 0xFF56),
+    ("End", 0xFF57),
+    ("Select", 0xFF60),
+    ("Print", 0xFF61),
+    ("Execute", 0xFF62),
+    ("Insert", 0xFF63),
+    ("Delete", 0xFFFF),
+    ("F1", 0xFFBE),
+    ("F2", 0xFFBF),
+    ("F3", 0xFFC0),
+    ("F4", 0xFFC1),
+    ("F5", 0xFFC2),
+    ("F6", 0xFFC3),
+    ("F7", 0xFFC4),
+    ("F8", 0xFFC5),
+    ("F9", 0xFFC6),
+    ("F10", 0xFFC7),
+    ("F11", 0xFFC8),
+    ("F12", 0xFFC9),
+    ("F13", 0xFFCA),
+    ("F14", 0xFFCB),
+    ("F15", 0xFFCC),
+    ("F16", 0xFFCD),
+    ("F17", 0xFFCE),
+    ("F18", 0xFFCF),
+    ("F19", 0xFFD0),
+    ("F20", 0xFFD1),
+    ("F21", 0xFFD2),
+    ("F22", 0xFFD3),
+    ("F23", 0xFFD4),
+    ("F24", 0xFFD5),
+    ("Shift_L", 0xFFE1),
+    ("Shift_R", 0xFFE2),
+    ("Control_L", 0xFFE3),
+    ("Control_R", 0xFFE4),
+    ("Alt_L", 0xFFE9),
+    ("Alt_R", 0xFFEA),
+    ("Super_L", 0xFFEB),
+    ("Super_R", 0xFFEC),
+    // Printable ASCII other than letters and digits
+    ("space", 0x20),
+    ("exclam", 0x21),
+    ("quotedbl", 0x22),
+    ("numbersign", 0x23),
+    ("dollar", 0x24),
+    ("percent", 0x25),
+    ("ampersand", 0x26),
+    ("apostrophe", 0x27),
+    ("quoteright", 0x27),
+    ("parenleft", 0x28),
+    ("parenright", 0x29),
+    ("asterisk", 0x2A),
+    ("plus", 0x2B),
+    ("comma", 0x2C),
+    ("minus", 0x2D),
+    ("period", 0x2E),
+    ("slash", 0x2F),
+    ("colon", 0x3A),
+    ("semicolon", 0x3B),
+    ("less", 0x3C),
+    ("equal", 0x3D),
+    ("greater", 0x3E),
+    ("question", 0x3F),
+    ("at", 0x40),
+    ("bracketleft", 0x5B),
+    ("backslash", 0x5C),
+    ("bracketright", 0x5D),
+    ("asciicircum", 0x5E),
+    ("underscore", 0x5F),
+    ("grave", 0x60),
+    ("quoteleft", 0x60),
+    ("braceleft", 0x7B),
+    ("bar", 0x7C),
+    ("braceright", 0x7D),
+    ("asciitilde", 0x7E),
+    // Latin-1
+    ("nobreakspace", 0xA0),
+    ("exclamdown", 0xA1),
+    ("cent", 0xA2),
+    ("sterling", 0xA3),
+    ("currency", 0xA4),
+    ("yen", 0xA5),
+    ("brokenbar", 0xA6),
+    ("section", 0xA7),
+    ("diaeresis", 0xA8),
+    ("copyright", 0xA9),
+    ("ordfeminine", 0xAA),
+    ("guillemotleft", 0xAB),
+    ("guillemetleft", 0xAB),
+    ("notsign", 0xAC),
+    ("hyphen", 0xAD),
+    ("registered", 0xAE),
+    ("macron", 0xAF),
+    ("degree", 0xB0),
+    ("plusminus", 0xB1),
+    ("twosuperior", 0xB2),
+    ("threesuperior", 0xB3),
+    ("acute", 0xB4),
+    ("mu", 0xB5),
+    ("paragraph", 0xB6),
+    ("periodcentered", 0xB7),
+    ("cedilla", 0xB8),
+    ("onesuperior", 0xB9),
+    ("masculine", 0xBA),
+    ("ordmasculine", 0xBA),
+    ("guillemotright", 0xBB),
+    ("guillemetright", 0xBB),
+    ("onequarter", 0xBC),
+    ("onehalf", 0xBD),
+    ("threequarters", 0xBE),
+    ("questiondown", 0xBF),
+    ("Agrave", 0xC0),
+    ("Aacute", 0xC1),
+    ("Acircumflex", 0xC2),
+    ("Atilde", 0xC3),
+    ("Adiaeresis", 0xC4),
+    ("Aring", 0xC5),
+    ("AE", 0xC6),
+    ("Ccedilla", 0xC7),
+    ("Egrave", 0xC8),
+    ("Eacute", 0xC9),
+    ("Ecircumflex", 0xCA),
+    ("Ediaeresis", 0xCB),
+    ("Igrave", 0xCC),
+    ("Iacute", 0xCD),
+    ("Icircumflex", 0xCE),
+    ("Idiaeresis", 0xCF),
+    ("ETH", 0xD0),
+    ("Eth", 0xD0),
+    ("Ntilde", 0xD1),
+    ("Ograve", 0xD2),
+    ("Oacute", 0xD3),
+    ("Ocircumflex", 0xD4),
+    ("Otilde", 0xD5),
+    ("Odiaeresis", 0xD6),
+    ("multiply", 0xD7),
+    ("Oslash", 0xD8),
+    ("Ooblique", 0xD8),
+    ("Ugrave", 0xD9),
+    ("Uacute", 0xDA),
+    ("Ucircumflex", 0xDB),
+    ("Udiaeresis", 0xDC),
+    ("Yacute", 0xDD),
+    ("THORN", 0xDE),
+    ("Thorn", 0xDE),
+    ("ssharp", 0xDF),
+    ("agrave", 0xE0),
+    ("aacute", 0xE1),
+    ("acircumflex", 0xE2),
+    ("atilde", 0xE3),
+    ("adiaeresis", 0xE4),
+    ("aring", 0xE5),
+    ("ae", 0xE6),
+    ("ccedilla", 0xE7),
+    ("egrave", 0xE8),
+    ("eacute", 0xE9),
+    ("ecircumflex", 0xEA),
+    ("ediaeresis", 0xEB),
+    ("igrave", 0xEC),
+    ("iacute", 0xED),
+    ("icircumflex", 0xEE),
+    ("idiaeresis", 0xEF),
+    ("eth", 0xF0),
+    ("ntilde", 0xF1),
+    ("ograve", 0xF2),
+    ("oacute", 0xF3),
+    ("ocircumflex", 0xF4),
+    ("otilde", 0xF5),
+    ("odiaeresis", 0xF6),
+    ("division", 0xF7),
+    ("oslash", 0xF8),
+    ("ooblique", 0xF8),
+    ("ugrave", 0xF9),
+    ("uacute", 0xFA),
+    ("ucircumflex", 0xFB),
+    ("udiaeresis", 0xFC),
+    ("yacute", 0xFD),
+    ("thorn", 0xFE),
+    ("ydiaeresis", 0xFF),
+];
+
+/// The first xkb name `key_from_string` reads for `keysym`, or `None` when the
+/// keysym has no listed name (letters and digits are read as themselves)
+pub fn key_name(keysym: u32) -> Option<&'static str> {
+    KEY_NAMES
+        .iter()
+        .find(|(_, sym)| *sym == keysym)
+        .map(|(name, _)| *name)
+}
+
+/// The keysym of one key name: a listed xkb name, `U` and the code point in
+/// hex (`U3042`, either case of hex digit), or one printable character
+fn keysym_from_name(name: &str) -> Option<u32> {
+    if let Some((_, sym)) = KEY_NAMES.iter().find(|(n, _)| *n == name) {
+        return Some(*sym);
+    }
+    let mut chars = name.chars();
+    let first = chars.next()?;
+    if chars.next().is_none() {
+        let ch = first as u32;
+        return is_printable_char(ch).then(|| keysym_from_char(ch));
+    }
+    let hex = name.strip_prefix('U')?;
+    if hex.len() > 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let ch = u32::from_str_radix(hex, 16).ok()?;
+    is_printable_char(ch).then(|| keysym_from_char(ch))
+}
+
+/// Reads a key written the way fcitx5 writes it (`Control+j`, `semicolon`,
+/// `Shift+space`) as a keysym and fcitx5 modifier bits
+///
+/// The modifiers `Control`, `Alt`, `Shift` and `Super`, each followed by `+`,
+/// come before one key name. A key name is an xkb name (`a`, `J`, `semicolon`,
+/// `space`, `Return`, `BackSpace`, `F1`, `Prior`, `yen`, ...), one printable
+/// character (`;` is `semicolon`) or `U` and a code point in hex (`U3042`).
+/// Names and modifiers are case-sensitive (`return` and `control+j` are not
+/// read). Every keysym `keysym_from_windows_key` can return has a name.
+///
+/// The result is as written, not normalized: `Control+J` is (`J`, Ctrl) and
+/// `Control+j` is (`j`, Ctrl); `normalize_key` makes them the same key.
+///
+/// The empty string is "no key", (0, 0). Returns `None` for anything else that
+/// cannot be read (`Control+`, `+j`, `Control++`, `Ctrl+j`, an unknown name).
+pub fn key_from_string(text: &str) -> Option<(u32, u32)> {
+    if text.is_empty() {
+        return Some((0, 0));
+    }
+    let mut parts = text.split('+');
+    let name = parts.next_back()?;
+    let mut modifiers = 0;
+    for part in parts {
+        modifiers |= match part {
+            "Control" => MOD_CTRL,
+            "Alt" => MOD_ALT,
+            "Shift" => MOD_SHIFT,
+            "Super" => MOD_SUPER,
+            _ => return None,
+        };
+    }
+    let keysym = keysym_from_name(name)?;
+    Some((keysym, modifiers))
+}

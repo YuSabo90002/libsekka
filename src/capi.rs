@@ -23,7 +23,9 @@ use crate::context::{ConversionState, RegistrationCursorMove, SekkaContext};
 use crate::dictionary::immutable_dict::ImmutableFileDict;
 use crate::dictionary::user_dict::UserDict;
 use crate::dictionary::{DictError, Dictionary};
-use crate::key_map::{is_lone_modifier_key, keysym_from_windows_key, normalize_key};
+use crate::key_map::{
+    is_lone_modifier_key, key_from_string, keysym_from_windows_key, normalize_key,
+};
 use crate::key_options::{
     is_valid_hint_keysym, is_valid_selection_keys, KeyState, PressAction, ReleaseAction,
 };
@@ -814,6 +816,10 @@ pub struct SekkaContextFfi {
     /// The conversion trigger keys of `sekka_context_handle_key`, each already
     /// normalized (`key_map::normalize_key`). Ctrl+j alone for a new context.
     trigger_keys: Vec<(u32, u32)>,
+    /// Whether a forward that a key release asks for is turned into a commit of
+    /// the key's character (`sekka_context_set_release_forward_as_text`). Off
+    /// for a new context.
+    release_forward_as_text: bool,
 }
 
 impl SekkaContextFfi {
@@ -863,6 +869,7 @@ pub extern "C" fn sekka_context_new() -> *mut SekkaContextFfi {
             keys: KeyState::new(),
             hint_keysym: 0,
             trigger_keys: vec![normalize_key(DEFAULT_TRIGGER_KEY.0, DEFAULT_TRIGGER_KEY.1)],
+            release_forward_as_text: false,
         });
         Box::into_raw(ffi)
     })
@@ -1288,6 +1295,13 @@ fn process_release(ctx: &mut SekkaContextFfi, keysym: u32) -> c_int {
             // stands for is not consumed, ask the frontend to forward it.
             if consumed == 0 {
                 ctx.forward_key = true;
+            }
+            // A frontend that cannot send a key press after the fact
+            // (`sekka_context_set_release_forward_as_text`) gets the Space as
+            // committed text instead, after whatever was committed before it.
+            if ctx.forward_key && ctx.release_forward_as_text {
+                ctx.forward_key = false;
+                ctx.ctx.commit_alt_passthrough_char(' ');
             }
             1
         }
@@ -2235,6 +2249,7 @@ fn query_key_event(ctx: &SekkaContextFfi, keysym: u32, modifiers: u32, is_releas
         keys: ctx.keys.clone(),
         hint_keysym: ctx.hint_keysym,
         trigger_keys: ctx.trigger_keys.clone(),
+        release_forward_as_text: ctx.release_forward_as_text,
     };
     if handle_key_event(&mut fork, keysym, modifiers, is_release) == 0 {
         SEKKA_KEY_PASS
@@ -2895,6 +2910,103 @@ pub unsafe extern "C" fn sekka_context_set_hint_key_with_modifiers(
         } else {
             set_hint_keysym(ctx, keysym)
         }
+    }))
+    .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Key strings and release forwards (M026)
+// ---------------------------------------------------------------------------
+
+/// Reads a key written the way fcitx5 writes it ("Control+j", "semicolon",
+/// "Shift+space") as a keysym and modifiers
+///
+/// The modifiers `Control`, `Alt`, `Shift` and `Super`, each followed by `+`,
+/// come before one key name. A key name is a case-sensitive xkb name (`a`,
+/// `J`, `semicolon`, `space`, `Return`, `BackSpace`, `F1`, `Prior`, ...), one
+/// printable character (`;` is the same as `semicolon`) or `U` and a code
+/// point in hex (`U3042`). Every keysym `sekka_keysym_from_windows_key` can
+/// return has a name. The result is as written, not normalized: `Control+J`
+/// is (`J`, Ctrl) and `Control+j` is (`j`, Ctrl), which the trigger keys
+/// compare as the same key.
+///
+/// # Arguments
+/// * `text` - the key string, NUL-terminated UTF-8
+/// * `out_keysym` - where the keysym is written
+/// * `out_modifiers` - where the modifiers are written: Shift `0x1`, Ctrl
+///   `0x4`, Alt `0x8`, Super `0x40`
+///
+/// # Returns
+/// 1 after writing both outputs; the empty string is "no key" and writes
+/// (0, 0). 0 for a string that cannot be read (`return`, `control+j`,
+/// `Ctrl+j`, `Control+`, an unknown name), a NULL `text` or output, a `text`
+/// that is not UTF-8, or on panic; nothing is written then.
+///
+/// # Safety
+/// `text` must be NULL or point to a NUL-terminated string. `out_keysym` and
+/// `out_modifiers` must each be NULL or point to a writable `u32`.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_key_from_string(
+    text: *const c_char,
+    out_keysym: *mut u32,
+    out_modifiers: *mut u32,
+) -> c_int {
+    if text.is_null() || out_keysym.is_null() || out_modifiers.is_null() {
+        return 0;
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Ok(text) = unsafe { CStr::from_ptr(text) }.to_str() else {
+            return 0;
+        };
+        match key_from_string(text) {
+            Some((keysym, modifiers)) => {
+                unsafe {
+                    *out_keysym = keysym;
+                    *out_modifiers = modifiers;
+                }
+                1
+            }
+            None => 0,
+        }
+    }))
+    .unwrap_or(0)
+}
+
+/// Turns a forward that a key release asks for into a commit of that key's
+/// character (off for a new context)
+///
+/// For a frontend that cannot send a key press to the application after the
+/// fact (TSF). When on and the handling of a key release asks for the key to be
+/// forwarded (today only a SandS Space pressed and released alone), the key's
+/// character (`" "` for Space) is added to the end of the committed output
+/// (`sekka_context_poll_output`) instead, and `sekka_context_take_forward_key`
+/// returns 0. Whether the release is consumed does not change. A forward asked
+/// for by a key press (Tab, Enter, a key after a sticky shift key, ...) is
+/// unchanged. `sekka_context_query_key` answers with the same setting (a SandS
+/// Space tap's release is `SEKKA_KEY_EAT` when on). A held Space, a pending
+/// sticky key and the preedit do not change. fcitx5-sekka does not call this.
+///
+/// # Arguments
+/// * `ctx` - pointer to the input context
+/// * `enabled` - non-zero turns it on
+///
+/// # Returns
+/// 1 when applied. 0 for a NULL pointer or on panic.
+///
+/// # Safety
+/// `ctx` must be NULL or an unfreed pointer returned by `sekka_context_new`.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_context_set_release_forward_as_text(
+    ctx: *mut SekkaContextFfi,
+    enabled: c_int,
+) -> c_int {
+    if ctx.is_null() {
+        return 0;
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = unsafe { &mut *ctx };
+        ctx.release_forward_as_text = enabled != 0;
+        1
     }))
     .unwrap_or(0)
 }
@@ -11073,6 +11185,455 @@ mod tests {
             assert_eq!((&*ctx).ctx.hint_key(), None);
             assert_eq!((&*ctx).keys.options(), KeyOptions::default());
             sekka_context_free(ctx);
+        }
+    }
+
+    // === M026: key strings (E9) and release forwards as text (E6) ===
+
+    /// `sekka_key_from_string` on a Rust string: `Some((keysym, modifiers))`
+    /// when it returns 1, `None` when it returns 0 (and then checks that
+    /// nothing was written)
+    fn read_key(text: &str) -> Option<(u32, u32)> {
+        let c_text = CString::new(text).unwrap();
+        read_key_bytes(c_text.as_ptr())
+    }
+
+    fn read_key_bytes(text: *const c_char) -> Option<(u32, u32)> {
+        const UNTOUCHED: u32 = 0xDEAD_BEEF;
+        let mut keysym = UNTOUCHED;
+        let mut modifiers = UNTOUCHED;
+        let r = unsafe { sekka_key_from_string(text, &mut keysym, &mut modifiers) };
+        if r == 1 {
+            Some((keysym, modifiers))
+        } else {
+            assert_eq!(r, 0);
+            assert_eq!((keysym, modifiers), (UNTOUCHED, UNTOUCHED));
+            None
+        }
+    }
+
+    #[test]
+    fn e9_reads_keys_written_the_fcitx5_way() {
+        assert_eq!(read_key("Control+j"), Some((0x6A, CTRL)));
+        assert_eq!(read_key("semicolon"), Some((0x3B, 0)));
+        assert_eq!(read_key(";"), Some((0x3B, 0)));
+        assert_eq!(read_key("Shift+space"), Some((0x20, SHIFT)));
+        assert_eq!(read_key("Return"), Some((0xFF0D, 0)));
+        assert_eq!(read_key("BackSpace"), Some((0xFF08, 0)));
+        assert_eq!(read_key("F1"), Some((0xFFBE, 0)));
+        assert_eq!(read_key("F24"), Some((0xFFD5, 0)));
+        assert_eq!(read_key("Prior"), Some((0xFF55, 0)));
+        assert_eq!(read_key("Next"), Some((0xFF56, 0)));
+        assert_eq!(read_key("yen"), Some((0xA5, 0)));
+        assert_eq!(read_key("a"), Some((0x61, 0)));
+        assert_eq!(read_key("7"), Some((0x37, 0)));
+        assert_eq!(
+            read_key("Control+Alt+Shift+Super+a"),
+            Some((0x61, CTRL | 0x8 | SHIFT | 0x40))
+        );
+        assert_eq!(read_key("Alt+F4"), Some((0xFFC1, 0x8)));
+        // U and a code point in hex, either case of hex digit.
+        assert_eq!(read_key("U3042"), Some((0x0100_3042, 0)));
+        assert_eq!(read_key("U30a2"), Some((0x0100_30A2, 0)));
+        assert_eq!(read_key("U00E9"), Some((0xE9, 0)));
+        // A lone U is the letter.
+        assert_eq!(read_key("U"), Some((0x55, 0)));
+        // The empty string is "no key".
+        assert_eq!(read_key(""), Some((0, 0)));
+    }
+
+    #[test]
+    fn e9_reading_keeps_the_case_as_written_and_normalizes_to_one_key() {
+        // fcitx5's config file writes Control+j; its key capture may write
+        // Control+J. Both are read as written, and normalize to the same key.
+        let lower = read_key("Control+j").unwrap();
+        let upper = read_key("Control+J").unwrap();
+        assert_eq!(lower, (0x6A, CTRL));
+        assert_eq!(upper, (0x4A, CTRL));
+        assert_eq!(
+            normalize_key(lower.0, lower.1),
+            normalize_key(upper.0, upper.1)
+        );
+        // Names and modifiers are case-sensitive.
+        assert_eq!(read_key("return"), None);
+        assert_eq!(read_key("RETURN"), None);
+        assert_eq!(read_key("control+j"), None);
+        assert_eq!(read_key("CONTROL+j"), None);
+        assert_eq!(read_key("Semicolon"), None);
+        assert_eq!(read_key("f1"), None);
+    }
+
+    #[test]
+    fn e9_unreadable_strings_return_0_and_write_nothing() {
+        for text in [
+            "Control+",
+            "+j",
+            "Control++",
+            "+",
+            "Ctrl+j",
+            "Hyper+j",
+            "Meta+j",
+            "Control+Ctrl+j",
+            "nosuchkey",
+            "Control+nosuchkey",
+            "jj",
+            "Uxyz",
+            "U110000",
+            "U0001",
+            "U007F",
+            " Control+j",
+            "Control+j ",
+            "Control +j",
+        ] {
+            assert_eq!(read_key(text), None, "{:?}", text);
+        }
+        // A control character is not a key.
+        assert_eq!(read_key("\t"), None);
+        // NULL text or output.
+        assert_eq!(read_key_bytes(ptr::null()), None);
+        let text = CString::new("Control+j").unwrap();
+        let mut value = 7u32;
+        unsafe {
+            assert_eq!(
+                sekka_key_from_string(text.as_ptr(), ptr::null_mut(), &mut value),
+                0
+            );
+            assert_eq!(
+                sekka_key_from_string(text.as_ptr(), &mut value, ptr::null_mut()),
+                0
+            );
+        }
+        assert_eq!(value, 7);
+        // Not UTF-8.
+        let bytes = b"Control+\xff\0";
+        assert_eq!(read_key_bytes(bytes.as_ptr() as *const c_char), None);
+    }
+
+    #[test]
+    fn e9_every_keysym_of_the_windows_key_mapping_reads_back_from_its_name() {
+        use crate::key_map::key_name;
+
+        // The name of a keysym: a listed name, or the character itself for a
+        // letter or a digit.
+        fn name_of(keysym: u32) -> String {
+            match key_name(keysym) {
+                Some(name) => name.to_string(),
+                None => {
+                    let ch = char::from_u32(keysym).unwrap();
+                    assert!(ch.is_ascii_alphanumeric(), "no name for {:#x}", keysym);
+                    ch.to_string()
+                }
+            }
+        }
+
+        // The fixed table: every virtual key with no character, left and right.
+        let mut fixed = Vec::new();
+        for vk in 0..=0xFFu32 {
+            for (scan_code, extended) in [(0, false), (0x36, false), (0, true)] {
+                if let Some((keysym, _)) = keysym_from_windows_key(vk, scan_code, extended, 0, 0, 0)
+                {
+                    fixed.push(keysym);
+                }
+            }
+        }
+        // VK_BACK through VK_DELETE, F1-F24 and the modifier keys are there.
+        assert!(fixed.len() >= 50, "{}", fixed.len());
+        // Printable ASCII and Latin-1 (the characters themselves).
+        let characters = (0x20..=0x7Eu32).chain(0xA0..=0xFFu32);
+        for keysym in fixed.into_iter().chain(characters) {
+            let name = name_of(keysym);
+            assert_eq!(read_key(&name), Some((keysym, 0)), "{:?}", name);
+            let with_ctrl = format!("Control+{}", name);
+            assert_eq!(
+                read_key(&with_ctrl),
+                Some((keysym, CTRL)),
+                "{:?}",
+                with_ctrl
+            );
+        }
+        // Every printable ASCII character also reads as itself.
+        for keysym in 0x21..=0x7Eu32 {
+            let ch = char::from_u32(keysym).unwrap().to_string();
+            if ch == "+" {
+                continue; // `+` joins the modifiers; `plus` names it
+            }
+            assert_eq!(read_key(&ch), Some((keysym, 0)), "{:?}", ch);
+        }
+        // Characters beyond Latin-1 are written as U and the code point.
+        for ch in ['あ', 'ア', '漢', '€', '😀'] {
+            let keysym = keysym_from_windows_key(0xE7, 0, false, ch as u32, 0, 0)
+                .unwrap()
+                .0;
+            let name = format!("U{:04X}", ch as u32);
+            assert_eq!(read_key(&name), Some((keysym, 0)), "{:?}", name);
+            assert_eq!(read_key(&ch.to_string()), Some((keysym, 0)), "{:?}", ch);
+        }
+    }
+
+    /// One key event for the E6 tests: (keysym, modifiers, is_release)
+    type E6Key = (u32, u32, bool);
+
+    /// What a frontend sees for one key event through `sekka_context_handle_key`
+    #[derive(Debug, PartialEq, Clone)]
+    struct E6Step {
+        query: c_int,
+        consumed: c_int,
+        forward: c_int,
+        output: String,
+    }
+
+    fn e6_press(keysym: u32) -> E6Key {
+        (keysym, 0, false)
+    }
+
+    fn e6_release(keysym: u32) -> E6Key {
+        (keysym, 0, true)
+    }
+
+    /// Runs `keys` through `sekka_context_handle_key` on a new context with
+    /// SandS on, the sticky key `sticky` (0 for none), Space as a trigger key
+    /// when `space_trigger`, and the release-forward setting `on`. Each step
+    /// asks `sekka_context_query_key` first and checks that its answer agrees
+    /// with what the key then does. Returns every step and the final preedit.
+    unsafe fn e6_run(
+        on: bool,
+        sticky: u32,
+        space_trigger: bool,
+        keys: &[E6Key],
+    ) -> (Vec<E6Step>, String) {
+        unsafe {
+            let ctx = sekka_context_new();
+            assert!(!(&*ctx).release_forward_as_text);
+            assert_eq!(sekka_context_set_sands(ctx, 1), 1);
+            if space_trigger {
+                let trigger: [u32; 4] = [0x6A, CTRL, SPACE, 0];
+                assert_eq!(sekka_context_set_trigger_keys(ctx, trigger.as_ptr(), 2), 1);
+            }
+            assert_eq!(sekka_context_set_sticky_key(ctx, sticky, 0), 1);
+            assert_eq!(
+                sekka_context_set_release_forward_as_text(ctx, on as c_int),
+                1
+            );
+            let mut steps = Vec::new();
+            for &(keysym, modifiers, release) in keys {
+                let query = sekka_context_query_key(ctx, keysym, modifiers, release as c_int);
+                let consumed = sekka_context_handle_key(ctx, keysym, modifiers, release as c_int);
+                let forward = sekka_context_take_forward_key(ctx);
+                let mut output = String::new();
+                while let Some(out) = take_output(ctx) {
+                    output.push_str(&out);
+                }
+                let expected = if consumed == 0 {
+                    SEKKA_KEY_PASS
+                } else if forward == 1 {
+                    SEKKA_KEY_COMMIT_AND_FORWARD
+                } else {
+                    SEKKA_KEY_EAT
+                };
+                assert_eq!(
+                    query, expected,
+                    "query and handle disagree on {:#x}",
+                    keysym
+                );
+                steps.push(E6Step {
+                    query,
+                    consumed,
+                    forward,
+                    output,
+                });
+            }
+            let preedit = preedit_string(ctx);
+            sekka_context_free(ctx);
+            (steps, preedit)
+        }
+    }
+
+    /// The off result with every release forward replaced by a committed `" "`
+    fn e6_forward_as_text(keys: &[E6Key], off: &[E6Step]) -> Vec<E6Step> {
+        keys.iter()
+            .zip(off)
+            .map(|(key, step)| {
+                let mut step = step.clone();
+                if key.2 && step.forward == 1 {
+                    step.forward = 0;
+                    step.query = SEKKA_KEY_EAT;
+                    step.output.push(' ');
+                }
+                step
+            })
+            .collect()
+    }
+
+    fn e6_tap() -> Vec<E6Key> {
+        vec![e6_press(SPACE), e6_release(SPACE)]
+    }
+
+    fn e6_typed(word: &str) -> Vec<E6Key> {
+        word.chars().map(|c| e6_press(c as u32)).collect()
+    }
+
+    #[test]
+    fn e6_off_keeps_the_release_forward_of_a_space_tap() {
+        unsafe {
+            // N6: a new context is off, and a SandS Space tap still asks for a
+            // forward on its release, as fcitx5-sekka expects.
+            let (steps, preedit) = e6_run(false, 0, false, &e6_tap());
+            assert_eq!(steps[0].consumed, 1);
+            assert_eq!(
+                steps[1],
+                E6Step {
+                    query: SEKKA_KEY_COMMIT_AND_FORWARD,
+                    consumed: 1,
+                    forward: 1,
+                    output: String::new(),
+                }
+            );
+            assert_eq!(preedit, "");
+            assert_eq!(
+                sekka_context_set_release_forward_as_text(ptr::null_mut(), 1),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn e6_on_commits_one_space_for_a_tap_even_after_auto_repeat() {
+        unsafe {
+            let (steps, preedit) = e6_run(true, 0, false, &e6_tap());
+            assert_eq!(
+                steps[1],
+                E6Step {
+                    query: SEKKA_KEY_EAT,
+                    consumed: 1,
+                    forward: 0,
+                    output: " ".to_string(),
+                }
+            );
+            assert_eq!(preedit, "");
+
+            // A held Space repeats; the release still gives one space.
+            let keys = [
+                e6_press(SPACE),
+                e6_press(SPACE),
+                e6_press(SPACE),
+                e6_press(SPACE),
+                e6_release(SPACE),
+            ];
+            let (steps, _) = e6_run(true, 0, false, &keys);
+            let all: String = steps.iter().map(|s| s.output.as_str()).collect();
+            assert_eq!(all, " ");
+            assert!(steps.iter().all(|s| s.forward == 0));
+
+            // Turning it off again restores the forward.
+            let ctx = sekka_context_new();
+            assert_eq!(sekka_context_set_sands(ctx, 1), 1);
+            assert_eq!(sekka_context_set_release_forward_as_text(ctx, 1), 1);
+            assert_eq!(sekka_context_set_release_forward_as_text(ctx, 0), 1);
+            assert_eq!(sekka_context_handle_key(ctx, SPACE, 0, 0), 1);
+            assert_eq!(
+                sekka_context_query_key(ctx, SPACE, 0, 1),
+                SEKKA_KEY_COMMIT_AND_FORWARD
+            );
+            assert_eq!(sekka_context_handle_key(ctx, SPACE, 0, 1), 1);
+            assert_eq!(sekka_context_take_forward_key(ctx), 1);
+            assert_eq!(take_output(ctx), None);
+            sekka_context_free(ctx);
+        }
+    }
+
+    #[test]
+    fn e6_a_key_pressed_while_space_is_held_gives_no_space_either_way() {
+        unsafe {
+            for key in [RETURN, b'1' as u32, b';' as u32, b'.' as u32, 0xFF09] {
+                for prefix in ["", "ka"] {
+                    let mut keys = e6_typed(prefix);
+                    keys.extend([
+                        e6_press(SPACE),
+                        e6_press(key),
+                        e6_release(key),
+                        e6_release(SPACE),
+                    ]);
+                    let off = e6_run(false, 0, false, &keys);
+                    let on = e6_run(true, 0, false, &keys);
+                    assert_eq!(on, off, "{:#x} after {:?}", key, prefix);
+                    // The Space release consumes and neither forwards nor types.
+                    let last = off.0.last().unwrap();
+                    assert_eq!((last.forward, last.output.as_str()), (0, ""));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn e6_a_tap_is_the_off_result_with_the_forward_as_a_space() {
+        unsafe {
+            // With and without a preedit, with Space as a trigger key, and with
+            // a pending sticky key before the tap.
+            let cases: Vec<(u32, bool, Vec<E6Key>)> = vec![
+                (0, false, e6_tap()),
+                (0, false, [e6_typed("ka"), e6_tap()].concat()),
+                (0, false, [e6_typed("Kanji"), e6_tap()].concat()),
+                (0, true, e6_tap()),
+                (0, true, [e6_typed("Kanji"), e6_tap()].concat()),
+                (SEMI, false, [vec![e6_press(SEMI)], e6_tap()].concat()),
+                (
+                    SEMI,
+                    false,
+                    [e6_typed("ka"), vec![e6_press(SEMI)], e6_tap()].concat(),
+                ),
+            ];
+            let mut forwarded = 0;
+            for (sticky, space_trigger, keys) in cases {
+                let off = e6_run(false, sticky, space_trigger, &keys);
+                let on = e6_run(true, sticky, space_trigger, &keys);
+                assert_eq!(on.1, off.1, "preedit for {:?}", keys);
+                assert_eq!(on.0, e6_forward_as_text(&keys, &off.0), "{:?}", keys);
+                forwarded += off.0.iter().filter(|s| s.forward == 1).count();
+            }
+            // The cases do include release forwards to replace.
+            assert!(forwarded >= 2, "{}", forwarded);
+        }
+    }
+
+    #[test]
+    fn e6_press_forwards_are_unchanged_when_on() {
+        unsafe {
+            let cases: Vec<(u32, Vec<E6Key>)> = vec![
+                // Tab and Enter with a preedit commit and forward.
+                (0, [e6_typed("ka"), vec![e6_press(0xFF09)]].concat()),
+                (0, [e6_typed("ka"), vec![e6_press(RETURN)]].concat()),
+                (0, [e6_typed("ka"), vec![e6_press(0xFF1B)]].concat()),
+                // A key the sticky key does not use after it.
+                (SEMI, vec![e6_press(SEMI), e6_press(RETURN)]),
+                (SEMI, vec![e6_press(SEMI), e6_press(0xFF09)]),
+                // The sticky key twice types it once (N8).
+                (SEMI, vec![e6_press(SEMI), e6_press(SEMI)]),
+                // A key while Space is held and after.
+                (
+                    0,
+                    [e6_typed("ka"), vec![e6_press(SPACE), e6_press(RETURN)]].concat(),
+                ),
+            ];
+            for (sticky, keys) in cases {
+                let off = e6_run(false, sticky, false, &keys);
+                let on = e6_run(true, sticky, false, &keys);
+                assert_eq!(on, off, "{:?}", keys);
+            }
+            // The press forwards are really there.
+            let (steps, _) = e6_run(
+                true,
+                0,
+                false,
+                &[e6_typed("ka"), vec![e6_press(RETURN)]].concat(),
+            );
+            assert_eq!(steps[2].query, SEKKA_KEY_COMMIT_AND_FORWARD);
+            assert_eq!(steps[2].forward, 1);
+            // The second press of the sticky key types it once (into the
+            // romaji, as with an ordinary `;`).
+            let (steps, preedit) = e6_run(true, SEMI, false, &[e6_press(SEMI), e6_press(SEMI)]);
+            let typed: String = steps.iter().map(|s| s.output.as_str()).collect();
+            assert_eq!(format!("{}{}", typed, preedit), ";");
+            assert_eq!(steps[1].query, SEKKA_KEY_EAT);
         }
     }
 }

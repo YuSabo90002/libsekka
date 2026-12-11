@@ -92,6 +92,16 @@ pkg-config の `sekka`（`sekka.pc`）を置くので、`pkg-config --cflags --l
   修飾に写す純粋な関数（OS の API は呼ばない）。`ch` は修飾そのままの `ToUnicodeEx` の文字、
   `ch_plain` は Ctrl と Alt を離した文字（無ければ 0）。写せたら2つの出力に書いて 1。写せない
   キー・出力が NULL・パニックは 0 で、何も書かない。
+- `int sekka_key_from_string(const char *text, uint32_t *out_keysym, uint32_t *out_modifiers);`
+  — fcitx5 の書き方のキーの文字列（`Control+j`・`semicolon`・`Shift+space`）を keysym と修飾に
+  読む。修飾 `Control`・`Alt`・`Shift`・`Super` を `+` でつないだ後にキー名を1つ書く。キー名は
+  大小を区別する xkb の名前（`a`・`J`・`semicolon`・`space`・`Return`・`BackSpace`・`F1`・
+  `Prior` など）、印字できる1文字（`;` は `semicolon` と同じ）、または `U3042` の形で、
+  `sekka_keysym_from_windows_key` が返しうる keysym はすべて読める。書かれたとおりに返し、
+  正規化はしない（`Control+J` は (`J`, Ctrl)。変換キーとしては `Control+j` と同じ）。読めたら
+  2つの出力に書いて 1、空文字列は「キー無し」で (0, 0) を書いて 1。読めない文字列（`return`・
+  `control+j`・`Ctrl+j`・`Control+`・知らない名前）・NULL・UTF-8 でない・パニックは 0 で、
+  何も書かない。
 
 ### キーの設定
 
@@ -109,6 +119,15 @@ pkg-config の `sekka`（`sekka.pc`）を置くので、`pkg-config --cflags --l
   — ヒントのキーを (keysym, 修飾) で決める。`modifiers` が 0 なら
   `sekka_context_set_hint_key(ctx, keysym)` と同じ（戻り値も）。0 でなければ受け付けず、
   ヒントを無効にして 0。NULL・パニックは 0。
+- `int sekka_context_set_release_forward_as_text(SekkaContextFfi *ctx, int enabled);`
+  — キーを後からアプリに送れないフロントエンド（TSF）向けに、キーの離しの処理が素通しを
+  求めるとき（今は SandS の Space の単独タップだけ）、素通しの代わりにそのキーの文字（Space なら
+  `" "`）を確定の出力（`sekka_context_poll_output`）の末尾に足す設定を `enabled != 0` にする。
+  そのとき `sekka_context_take_forward_key` は 0 を返し、食べたかの戻り値は変わらない。押しの
+  時点の素通し（Tab・Enter・sticky の後の未消費のキーなど）は変わらない。
+  `sekka_context_query_key` も同じ設定で答える（on の SandS のタップの離しは `SEKKA_KEY_EAT`）。
+  押されたままの Space・保留の sticky のキー・プリエディットは変えない。新しいコンテキストは
+  off で、fcitx5-sekka は呼ばない。適用したら 1、NULL・パニックは 0。
 
 ### 候補のページとラベル
 
