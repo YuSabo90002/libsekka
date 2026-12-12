@@ -24,7 +24,7 @@ use crate::fuzzy::{fuzzy_filter_roman, FuzzySearchConfig};
 use crate::hint;
 use crate::kana_romaji::kana_to_hepburn;
 use crate::key_options::DEFAULT_SELECTION_KEYS;
-use crate::romaji::romaji_to_kana;
+use crate::romaji::{romaji_to_kana, symbol_rule_output};
 use crate::roman_index;
 use crate::symspell;
 
@@ -377,6 +377,9 @@ pub struct SekkaContext {
     /// candidates are built (Ctrl-J, the guide), so a change made while typing
     /// applies from the next Ctrl-J.
     hint_key: Option<char>,
+    /// The sticky shift key, or `None` when sticky shift is off. Only the symbol
+    /// rules read it (`starts_symbol_rule`).
+    sticky_key: Option<char>,
     /// The keys that pick a candidate on the shown page of the candidate window
     /// (M013), in label order. Their number is the page size. Never empty.
     selection_keys: Vec<char>,
@@ -550,6 +553,7 @@ impl SekkaContext {
             registration: None,
             guide_deadline: None,
             hint_key: None,
+            sticky_key: None,
             selection_keys: DEFAULT_SELECTION_KEYS.chars().collect(),
             hint_return: None,
         }
@@ -597,6 +601,17 @@ impl SekkaContext {
     /// The hint key in effect (M012)
     pub fn hint_key(&self) -> Option<char> {
         self.hint_key
+    }
+
+    /// Sets the sticky shift key (`None` when sticky shift is off), which the
+    /// symbol rules leave alone (`starts_symbol_rule`)
+    ///
+    /// Also applies to every word-registration step in progress.
+    pub fn set_sticky_key(&mut self, key: Option<char>) {
+        self.sticky_key = key;
+        if let Some(session) = self.registration.as_mut() {
+            session.inner.set_sticky_key(key);
+        }
     }
 
     /// Whether a press of `ch` is buffered as the hint key (M012)
@@ -787,6 +802,26 @@ impl SekkaContext {
         self.romaji_buffer.push('/');
         self.preedit = self.romaji_buffer.clone();
         true
+    }
+
+    /// Whether `ch` is buffered to start a symbol rule (`z(`, `z/` and so on)
+    ///
+    /// True only in the Input state with no staged candidate, when the romaji
+    /// typed so far (a held `/` at its head aside, as Ctrl-J drops it) is exactly
+    /// a lowercase `z` and `ch` is neither the hint key in effect nor the sticky
+    /// shift key. The frontend asks this only for the
+    /// symbols that are not romaji characters (`(` `)` `{` `}` `*` `/`); for
+    /// anything else they keep their existing handling. Asking changes nothing.
+    pub fn starts_symbol_rule(&self, ch: char) -> bool {
+        self.state == ConversionState::Input
+            && self.last_commit.is_none()
+            && self
+                .romaji_buffer
+                .strip_prefix('/')
+                .unwrap_or(&self.romaji_buffer)
+                == "z"
+            && self.hint_key != Some(ch)
+            && self.sticky_key != Some(ch)
     }
 
     /// Commits whatever this key event commits and appends `ch` to it (D-158)
@@ -1028,6 +1063,7 @@ impl SekkaContext {
         let mut inner = SekkaContext::new();
         inner.dictionaries = self.dictionaries.clone();
         inner.hint_key = self.hint_key;
+        inner.sticky_key = self.sticky_key;
         inner.selection_keys = self.selection_keys.clone();
 
         self.registration = Some(Box::new(RegistrationSession {
@@ -1533,6 +1569,7 @@ impl SekkaContext {
             }),
             guide_deadline: self.guide_deadline,
             hint_key: self.hint_key,
+            sticky_key: self.sticky_key,
             selection_keys: self.selection_keys.clone(),
             hint_return: self.hint_return.clone(),
         }
@@ -2118,6 +2155,16 @@ impl SekkaContext {
         if romaji.contains(AFFIX_MARKER) {
             return (self.build_affix_candidates(romaji), String::new());
         }
+        // Symbol rules: they apply only here, to a whole input that is exactly one
+        // rule (`z.`, `c1`, ...), never inside a longer input. The symbol comes
+        // first, before any shape classification would sort or fuzzy-match it
+        // among other words. No registration reading is offered.
+        if let Some(symbol) = symbol_rule_output(romaji) {
+            return (
+                self.build_symbol_rule_candidates(romaji, symbol),
+                String::new(),
+            );
+        }
         match classify_input_shape(romaji) {
             InputShape::CaseBased | InputShape::HiraganaConvertible => {
                 let request = analyze_input(romaji);
@@ -2284,6 +2331,27 @@ impl SekkaContext {
     fn build_symbol_candidates(&self, romaji: &str) -> Vec<Candidate> {
         let reading = romaji_to_kana(romaji);
         let mut list = self.lookup_dictionary_exact(&reading);
+        list.push(alphabet_zenkaku_candidate(romaji));
+        list.push(alphabet_hankaku_candidate(romaji));
+        list
+    }
+
+    /// Candidate building for input that is exactly one symbol rule (romaji.rs
+    /// `SYMBOL_RULES`, such as `z.` -> `…` or `c1` -> `①`)
+    ///
+    /// The symbol comes first, as a hiragana candidate (it is what the romaji
+    /// converts to, so Ctrl-U finds it), then the exact-match dictionary entries
+    /// for the symbol as a reading (no fuzzy search, so no other word can come
+    /// before or between them; an entry equal to the symbol is dropped), then the
+    /// full-width and half-width alphabet candidates. The list is not sorted, so
+    /// learning never moves the symbol from the head.
+    fn build_symbol_rule_candidates(&self, romaji: &str, symbol: &str) -> Vec<Candidate> {
+        let mut list = vec![hiragana_candidate(symbol)];
+        list.extend(
+            self.lookup_dictionary_exact(symbol)
+                .into_iter()
+                .filter(|c| c.display != symbol),
+        );
         list.push(alphabet_zenkaku_candidate(romaji));
         list.push(alphabet_hankaku_candidate(romaji));
         list
@@ -2744,6 +2812,195 @@ mod tests {
             "a second Ctrl-J in the commit display state should enter reselection"
         );
         committed
+    }
+
+    // === Symbol rules (z rules from SKK, c1 to c0 from SKKFEP) ===
+
+    /// Every candidate's display string in the reselection after converting `input`
+    fn symbol_rule_candidates(ctx: &mut SekkaContext, input: &str) -> Vec<String> {
+        commit_then_reselect(ctx, input);
+        ctx.get_candidates()
+            .iter()
+            .map(|c| c.display.clone())
+            .collect()
+    }
+
+    #[test]
+    fn every_symbol_rule_alone_converts_to_its_symbol_first() {
+        for (input, symbol) in crate::romaji::SYMBOL_RULES {
+            let mut ctx = SekkaContext::new();
+            let mut dict = MockDictionary::new();
+            // A word whose reading is the hiragana of the input with the symbol
+            // passed through, and one under the symbol itself.
+            dict.add_entry(symbol, "SYMBOL-WORD");
+            dict.add_entry(symbol, symbol);
+            ctx.add_dictionary(Arc::new(dict));
+
+            let staged = commit_then_reselect(&mut ctx, input);
+            assert_eq!(staged, symbol, "input={:?}", input);
+            let displays: Vec<String> = ctx
+                .get_candidates()
+                .iter()
+                .map(|c| c.display.clone())
+                .collect();
+            assert_eq!(
+                displays,
+                [
+                    symbol.to_string(),
+                    "SYMBOL-WORD".to_string(),
+                    alphabet_zenkaku_candidate(input).display,
+                    input.to_string(),
+                ],
+                "input={:?}: the symbol, the dictionary entry (no duplicate), the alphabet",
+                input
+            );
+        }
+    }
+
+    #[test]
+    fn the_next_key_commits_the_symbol() {
+        for (input, symbol) in [
+            ("z.", "…"),
+            ("zk", "↑"),
+            ("z/", "・"),
+            ("c1", "①"),
+            ("c0", "⑩"),
+        ] {
+            let mut ctx = SekkaContext::new();
+            for ch in input.chars() {
+                ctx.process_key(ch, false);
+            }
+            assert!(ctx.process_key('\0', true));
+            assert_eq!(ctx.get_preedit(), symbol, "input={:?}", input);
+            ctx.process_key('a', false);
+            assert_eq!(
+                ctx.poll_output().as_deref(),
+                Some(symbol),
+                "input={:?}",
+                input
+            );
+            assert_eq!(ctx.get_preedit(), "a");
+        }
+    }
+
+    #[test]
+    fn a_learned_dictionary_entry_never_moves_the_symbol_from_the_head() {
+        let mut ctx = SekkaContext::new();
+        let mut dict = MockDictionary::new();
+        dict.add_entry_with_last_selected("…", "LEARNED", 99);
+        // A word a fuzzy search on the romaji could find stays out of the list.
+        dict.add_entry("ずー", "ZOO");
+        ctx.add_dictionary(Arc::new(dict));
+        assert_eq!(
+            symbol_rule_candidates(&mut ctx, "z."),
+            ["…", "LEARNED", "ｚ．", "z."]
+        );
+    }
+
+    #[test]
+    fn a_symbol_rule_inside_a_longer_input_is_not_converted() {
+        // The rules apply only to a whole input: anything before or after a rule
+        // leaves the input exactly as on master (no symbol among the candidates).
+        for input in ["sorez.", "xz.", "ac1", "z.a"] {
+            let mut ctx = SekkaContext::new();
+            let displays = symbol_rule_candidates(&mut ctx, input);
+            for (_, symbol) in crate::romaji::SYMBOL_RULES {
+                assert!(
+                    !displays.iter().any(|d| d.contains(symbol)),
+                    "input={:?}: {:?}",
+                    input,
+                    displays
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_rule_typed_after_converting_another_word_is_a_whole_input() {
+        // `kore` Ctrl-J, then `z.`: the `z` commits これ and starts a new input,
+        // so the second Ctrl-J sees just `z.`.
+        let mut ctx = SekkaContext::new();
+        for ch in "kore".chars() {
+            ctx.process_key(ch, false);
+        }
+        assert!(ctx.process_key('\0', true));
+        assert_eq!(ctx.get_preedit(), "これ");
+        for ch in "z.".chars() {
+            ctx.process_key(ch, false);
+        }
+        assert_eq!(ctx.poll_output().as_deref(), Some("これ"));
+        assert!(ctx.process_key('\0', true));
+        assert_eq!(ctx.get_preedit(), "…");
+    }
+
+    #[test]
+    fn excluded_keys_do_not_convert_to_symbols() {
+        // z; (the default hint key) and zL (an uppercase letter decides the
+        // conversion type) are not symbol rules.
+        let mut ctx = SekkaContext::new();
+        ctx.set_hint_key(Some(';'));
+        let displays = symbol_rule_candidates(&mut ctx, "z;");
+        assert!(!displays.iter().any(|d| d.contains('゛')), "{:?}", displays);
+        assert_eq!(displays[0], "ｚ；");
+
+        let mut ctx = SekkaContext::new();
+        let displays = symbol_rule_candidates(&mut ctx, "zL");
+        assert!(!displays.iter().any(|d| d.contains('⇒')), "{:?}", displays);
+    }
+
+    #[test]
+    fn a_held_slash_before_a_symbol_rule_is_dropped_as_usual() {
+        // The slash separator (D-221) drops the held `/` before converting, so
+        // what is converted is just `z.`, a whole input.
+        let mut ctx = SekkaContext::new();
+        for ch in "ka".chars() {
+            ctx.process_key(ch, false);
+        }
+        assert!(ctx.commit_and_hold_slash());
+        assert_eq!(ctx.poll_output().as_deref(), Some("ka"));
+        for ch in "z.".chars() {
+            ctx.process_key(ch, false);
+        }
+        assert!(ctx.process_key('\0', true));
+        assert_eq!(ctx.get_preedit(), "…");
+    }
+
+    #[test]
+    fn starts_symbol_rule_only_right_after_a_lone_lowercase_z() {
+        let mut ctx = SekkaContext::new();
+        assert!(!ctx.starts_symbol_rule('('), "nothing typed");
+        ctx.process_key('z', false);
+        assert!(ctx.starts_symbol_rule('('));
+        assert!(ctx.starts_symbol_rule('/'));
+
+        ctx.set_hint_key(Some('('));
+        assert!(
+            !ctx.starts_symbol_rule('('),
+            "the hint key keeps its handling"
+        );
+        assert!(ctx.starts_symbol_rule(')'));
+        ctx.set_hint_key(None);
+        ctx.set_sticky_key(Some('*'));
+        assert!(!ctx.starts_symbol_rule('*'), "the sticky shift key too");
+        ctx.set_sticky_key(None);
+
+        assert!(ctx.process_key('\0', true));
+        assert!(!ctx.starts_symbol_rule('('), "a staged candidate");
+
+        // After a held `/` the romaji after it counts (`ka/z(`).
+        let mut held = SekkaContext::new();
+        held.process_key('k', false);
+        assert!(held.commit_and_hold_slash());
+        held.process_key('z', false);
+        assert!(held.starts_symbol_rule('('));
+
+        for typed in ["Z", "xz", "zz", "z/z"] {
+            let mut ctx = SekkaContext::new();
+            for ch in typed.chars() {
+                ctx.process_key(ch, false);
+            }
+            assert!(!ctx.starts_symbol_rule('('), "typed={:?}", typed);
+        }
     }
 
     // === State transition tests ===

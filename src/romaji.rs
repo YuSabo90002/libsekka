@@ -571,6 +571,57 @@ fn build_romaji_rules() -> Vec<RomajiRule> {
     rules
 }
 
+/// The symbol rules: `z` + a key from SKK (ddskk's `skk-rom-kana-base-rule-list`)
+/// and `c` + a digit for the circled numbers (SKKFEP's "丸数" setting)
+///
+/// They are not romaji rules: `romaji_to_kana`, `is_strictly_convertible` and the
+/// converter never read them, so a rule inside a longer input stays as typed.
+/// They apply only when the whole input of a conversion is exactly one rule, in
+/// lowercase (`symbol_rule_output`). Left out on purpose: `z;` (`;` is the
+/// default hint key), `zL` (an uppercase letter decides the conversion type),
+/// `z` + Space and `z1` to `z0`.
+pub(crate) const SYMBOL_RULES: [(&str, &str); 28] = [
+    ("z,", "\u{2025}"), // ‥
+    ("z.", "\u{2026}"), // …
+    ("z-", "\u{301C}"), // 〜 (WAVE DASH)
+    ("z[", "『"),
+    ("z]", "』"),
+    ("zh", "←"),
+    ("zj", "↓"),
+    ("zk", "↑"),
+    ("zl", "→"),
+    ("z@", "◎"),
+    ("z:", "\u{309C}"), // ゜
+    ("zn", "ー"),
+    ("z/", "・"),
+    ("z(", "（"),
+    ("z)", "）"),
+    ("z{", "【"),
+    ("z}", "】"),
+    ("z*", "※"),
+    ("c1", "①"),
+    ("c2", "②"),
+    ("c3", "③"),
+    ("c4", "④"),
+    ("c5", "⑤"),
+    ("c6", "⑥"),
+    ("c7", "⑦"),
+    ("c8", "⑧"),
+    ("c9", "⑨"),
+    ("c0", "⑩"),
+];
+
+/// The symbol a symbol rule gives when `input` is exactly that rule's input
+///
+/// `None` for anything else, including an uppercase spelling such as `Z.` and
+/// input with anything before or after the rule.
+pub fn symbol_rule_output(input: &str) -> Option<&'static str> {
+    SYMBOL_RULES
+        .iter()
+        .find(|(rule, _)| *rule == input)
+        .map(|(_, output)| *output)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -762,6 +813,93 @@ mod tests {
                 "input={:?}",
                 input
             );
+        }
+    }
+
+    // Every symbol rule (SKK's z rules and SKKFEP's circled numbers), written out
+    // here rather than read from SYMBOL_RULES so that a changed rule is caught.
+    const EXPECTED_SYMBOL_RULES: [(&str, &str); 28] = [
+        ("z,", "‥"),
+        ("z.", "…"),
+        ("z-", "〜"),
+        ("z[", "『"),
+        ("z]", "』"),
+        ("zh", "←"),
+        ("zj", "↓"),
+        ("zk", "↑"),
+        ("zl", "→"),
+        ("z@", "◎"),
+        ("z:", "゜"),
+        ("zn", "ー"),
+        ("z/", "・"),
+        ("z(", "（"),
+        ("z)", "）"),
+        ("z{", "【"),
+        ("z}", "】"),
+        ("z*", "※"),
+        ("c1", "①"),
+        ("c2", "②"),
+        ("c3", "③"),
+        ("c4", "④"),
+        ("c5", "⑤"),
+        ("c6", "⑥"),
+        ("c7", "⑦"),
+        ("c8", "⑧"),
+        ("c9", "⑨"),
+        ("c0", "⑩"),
+    ];
+
+    #[test]
+    fn symbol_rule_output_gives_every_rule() {
+        for (input, expected) in EXPECTED_SYMBOL_RULES {
+            assert_eq!(
+                symbol_rule_output(input),
+                Some(expected),
+                "input={:?}",
+                input
+            );
+        }
+        assert_eq!(SYMBOL_RULES.len(), EXPECTED_SYMBOL_RULES.len());
+    }
+
+    #[test]
+    fn symbol_rules_are_not_romaji_rules() {
+        // The romaji conversion is untouched: the rules apply only to a whole
+        // input, never inside one, and never to the converter.
+        for (input, _) in EXPECTED_SYMBOL_RULES {
+            assert!(
+                !RomajiConverter::new().rule_map.contains_key(input),
+                "input={:?}",
+                input
+            );
+        }
+        for (input, expected) in [
+            ("z.", "z."),
+            ("sorez.", "それz."),
+            ("ac1", "あc1"),
+            ("zk", "zk"),
+        ] {
+            assert_eq!(convert(input), expected, "input={:?}", input);
+        }
+        assert!(!is_strictly_convertible("z."));
+        assert!(!is_strictly_convertible("c1"));
+    }
+
+    #[test]
+    fn symbol_rule_output_needs_exactly_one_lowercase_rule() {
+        for input in ["Z.", "zK", "C1", "sorez.", "xz.", "z.a", "z", "c", "-", ""] {
+            assert_eq!(symbol_rule_output(input), None, "input={:?}", input);
+        }
+    }
+
+    #[test]
+    fn excluded_symbol_rules_are_not_rules() {
+        // The author's ruling: z; (the default hint key), zL (an uppercase letter
+        // decides the conversion type), z + Space and z1 to z0 are left out.
+        for input in [
+            "z;", "zL", "z ", "z1", "z2", "z3", "z4", "z5", "z6", "z7", "z8", "z9", "z0",
+        ] {
+            assert_eq!(symbol_rule_output(input), None, "input={:?}", input);
         }
     }
 

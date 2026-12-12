@@ -78,7 +78,9 @@ const AFFIX_MARKER_KEYSYM: u32 = 0x3E;
 /// (including whitespace) are instead appended to the commit string by
 /// `dispatch_input`. Digits are accepted together with upstream's number
 /// conversion branch (D-21, `InputShape::NumberOnly` / `NumberPrefixed`). Every
-/// other symbol and whitespace is a non-character key.
+/// other symbol and whitespace is a non-character key, except that the symbol
+/// rules buffer `(` `)` `{` `}` `*` `/` right after a lone `z`
+/// (`is_symbol_rule_key`).
 fn is_romaji_char(keysym: u32) -> bool {
     matches!(
         keysym,
@@ -96,6 +98,17 @@ fn is_romaji_char(keysym: u32) -> bool {
             | 0x3B // ;
             | 0x27 // '
     ) || keysym == b'-' as u32
+}
+
+/// Decides whether a key is one of the symbols that the symbol rules (romaji.rs
+/// `SYMBOL_RULES`) need in the buffer after a `z`: `(` `)` `{` `}` `*` `/`
+///
+/// None of them is a romaji character. They are buffered only when the romaji
+/// typed so far is exactly `z`, a held `/` aside
+/// (`SekkaContext::starts_symbol_rule`); anywhere
+/// else they keep D-158 and, for `/`, the slash separator of D-220.
+fn is_symbol_rule_key(keysym: u32) -> bool {
+    matches!(keysym, 0x28 | 0x29 | 0x7B | 0x7D | 0x2A | 0x2F)
 }
 
 /// Decides whether a keysym is a printable ASCII character (D-158)
@@ -367,6 +380,12 @@ fn is_selecting_table_key(selection_keys: &[char], keysym: u32, modifiers: u32) 
 /// their paths. The full-width `＞` never arrives here as `0x3E` and is not a marker.
 /// `affix_marker` is false only for the inner step of word registration
 /// (`handle_registration_key`), where `>` keeps its D-158/D-177 handling.
+///
+/// Symbol rules: `(` `)` `{` `}` `*` `/` without Ctrl/Alt/Super are buffered when
+/// the romaji typed so far is exactly `z` (after a held `/` too) and the key is neither the hint key in
+/// effect nor the sticky shift key, so that `z(` and the like can be converted
+/// with Ctrl-J. Judged after the D-12 flush and before the D-220 slash
+/// separator; in every other case these keys keep D-158 and D-220.
 fn dispatch_input(
     ctx: &mut SekkaContext,
     forward_key: &mut bool,
@@ -431,6 +450,14 @@ fn dispatch_input(
     // entry "flushing in several places" in RESEARCH.md, this happens once per
     // key event and only here).
     let flushed = ctx.flush_last_commit();
+
+    // Symbol rules: right after a lone `z`, `(` `)` `{` `}` `*` `/` are buffered
+    // like romaji characters (`z(` + Ctrl-J -> `（`); see `starts_symbol_rule`.
+    if !ctrl && !other && is_symbol_rule_key(keysym) && ctx.starts_symbol_rule(keysym as u8 as char)
+    {
+        ctx.process_key(keysym as u8 as char, false);
+        return 1;
+    }
 
     // D-220 (Phase 15): `/` with something in the romaji buffer commits the buffer as
     // it is (the left side is not converted) and holds the `/` at the head of the
@@ -823,7 +850,8 @@ pub struct SekkaContextFfi {
 }
 
 impl SekkaContextFfi {
-    /// Hands the hint key in effect to the context (M012)
+    /// Hands the hint key in effect (M012) and the sticky shift key (for the
+    /// symbol rules) to the context
     ///
     /// Called by both `sekka_context_set_hint_key` and
     /// `sekka_context_set_key_options`, so the result does not depend on which
@@ -831,9 +859,14 @@ impl SekkaContextFfi {
     /// effect, and sticky shift keeps the key.
     fn apply_hint_key(&mut self) {
         let key = self.hint_keysym;
-        let in_effect = key != 0 && key != self.keys.options().sticky_keysym;
+        let sticky = self.keys.options().sticky_keysym;
+        let in_effect = key != 0 && key != sticky;
         self.ctx
             .set_hint_key(in_effect.then_some(key as u8 as char));
+        // The symbol rules leave the sticky shift key alone, so the context is
+        // told which key it is.
+        self.ctx
+            .set_sticky_key((sticky != 0).then_some(sticky as u8 as char));
     }
 }
 
@@ -11634,6 +11667,190 @@ mod tests {
             let typed: String = steps.iter().map(|s| s.output.as_str()).collect();
             assert_eq!(format!("{}{}", typed, preedit), ";");
             assert_eq!(steps[1].query, SEKKA_KEY_EAT);
+        }
+    }
+
+    // --- Symbol rules: the keys they buffer after a lone `z` --------------------
+
+    /// Presses each character of `word` and then runs `tail`
+    unsafe fn run_word_then(ctx: *mut SekkaContextFfi, word: &str, tail: &[Ev]) -> Outcome {
+        let mut events = word_events(word);
+        events.extend_from_slice(tail);
+        unsafe { run_events(ctx, &events) }
+    }
+
+    /// A fresh context's outcome for `word` followed by `tail`
+    unsafe fn fresh_run(word: &str, tail: &[Ev]) -> Outcome {
+        unsafe {
+            let ctx = sekka_context_new();
+            let out = run_word_then(ctx, word, tail);
+            sekka_context_free(ctx);
+            out
+        }
+    }
+
+    #[test]
+    fn is_symbol_rule_key_accepts_exactly_the_six_symbols() {
+        for ch in ['(', ')', '{', '}', '*', '/'] {
+            assert!(is_symbol_rule_key(ch as u32), "{:?}", ch);
+            assert!(!is_romaji_char(ch as u32), "{:?}", ch);
+        }
+        for ch in ['+', '=', '`', '>', ' ', 'a', ';', '<', '.'] {
+            assert!(!is_symbol_rule_key(ch as u32), "{:?}", ch);
+        }
+    }
+
+    #[test]
+    fn each_symbol_rule_converts_through_the_c_abi() {
+        unsafe {
+            for (word, symbol) in [
+                ("z.", "…"),
+                ("z,", "‥"),
+                ("z-", "〜"),
+                ("zk", "↑"),
+                ("z/", "・"),
+                ("z(", "（"),
+                ("z)", "）"),
+                ("z{", "【"),
+                ("z}", "】"),
+                ("z*", "※"),
+                ("c1", "①"),
+                ("c0", "⑩"),
+            ] {
+                let ctx = sekka_context_new();
+                let out = run_word_then(ctx, word, &[Ev::T]);
+                assert!(
+                    out.consumed.iter().all(|&c| c == 1),
+                    "{}: {:?}",
+                    word,
+                    out.consumed
+                );
+                assert_eq!(out.output, "", "{}", word);
+                assert_eq!(out.preedit, symbol, "{}", word);
+                let next = run_events(ctx, &[Ev::P(b'a' as u32, 0)]);
+                assert_eq!(next.output, symbol, "{}: the next key commits it", word);
+                sekka_context_free(ctx);
+            }
+        }
+    }
+
+    #[test]
+    fn the_six_symbols_keep_d158_and_d220_anywhere_but_after_a_lone_z() {
+        unsafe {
+            // Alone: committed at once (D-158), `/` reaches the application.
+            for ch in ['(', ')', '{', '}', '*'] {
+                let out = fresh_run("", &[Ev::P(ch as u32, 0)]);
+                assert_eq!(out.consumed, [0], "{:?}: nothing to commit", ch);
+                assert_eq!(out.preedit, "", "{:?}", ch);
+            }
+            let out = fresh_run("", &[Ev::P(b'/' as u32, 0)]);
+            assert_eq!(out.consumed, [0]);
+
+            // After other romaji: committed with it (D-158) or the separator (D-220).
+            let out = fresh_run("xz(", &[]);
+            assert_eq!(out.output, "xz(");
+            assert_eq!(out.preedit, "");
+            let out = fresh_run("Z(", &[]);
+            assert_eq!(out.output, "Z(", "an uppercase Z is not a rule");
+            let out = fresh_run("ka/", &[]);
+            assert_eq!((out.output.as_str(), out.preedit.as_str()), ("ka", "/"));
+            let out = fresh_run("jazz/", &[]);
+            assert_eq!((out.output.as_str(), out.preedit.as_str()), ("jazz", "/"));
+            let out = fresh_run("Z/", &[]);
+            assert_eq!((out.output.as_str(), out.preedit.as_str()), ("Z", "/"));
+        }
+    }
+
+    #[test]
+    fn a_rule_after_the_slash_separator_converts() {
+        unsafe {
+            for (word, symbol) in [("ka/z(", "（"), ("ka/z.", "…"), ("ka/z/", "・")] {
+                let out = fresh_run(word, &[Ev::T]);
+                assert_eq!(
+                    out.output, "ka",
+                    "{}: the left side is committed as typed",
+                    word
+                );
+                assert_eq!(out.preedit, symbol, "{}", word);
+            }
+            // With `(` as the hint key, the `(` keeps D-158: the held `/` and the
+            // `z` are committed with it.
+            let ctx = sekka_context_new();
+            assert_eq!(sekka_context_set_hint_key(ctx, b'(' as u32), 1);
+            let out = run_word_then(ctx, "ka/z(", &[]);
+            assert_eq!(out.output, "ka/z(");
+            sekka_context_free(ctx);
+        }
+    }
+
+    #[test]
+    fn a_paren_before_a_word_behaves_as_on_master() {
+        unsafe {
+            let out = run_with_kanji_dict(OFF, &[Ev::P(b'(' as u32, 0)]);
+            assert_eq!(out.consumed, [0], "`(` alone reaches the application");
+            let mut events = word_events("(Kanji");
+            events.push(Ev::T);
+            let out = run_with_kanji_dict(OFF, &events);
+            assert_eq!(out.consumed[0], 0, "`(` reaches the application (D-158)");
+            assert_eq!(out.output, "");
+            assert_eq!(out.preedit, "漢字", "`Kanji` converts on its own");
+        }
+    }
+
+    #[test]
+    fn a_hint_or_sticky_key_among_the_six_keeps_its_handling() {
+        unsafe {
+            // With `(` as the hint key, `z(` is committed as typed (D-158).
+            let ctx = sekka_context_new();
+            assert_eq!(sekka_context_set_hint_key(ctx, b'(' as u32), 1);
+            let out = run_word_then(ctx, "z(", &[]);
+            assert_eq!(out.output, "z(");
+            sekka_context_free(ctx);
+
+            // The other keys still start a rule.
+            let ctx = sekka_context_new();
+            assert_eq!(sekka_context_set_hint_key(ctx, b'(' as u32), 1);
+            let out = run_word_then(ctx, "z)", &[Ev::T]);
+            assert_eq!(out.preedit, "）");
+            sekka_context_free(ctx);
+
+            // With `*` as the sticky shift key, `z` `*` `*` types `*` (sticky twice)
+            // and it is committed with the `z` as before.
+            let ctx = sekka_context_new();
+            assert_eq!(sekka_context_set_key_options(ctx, 0, b'*' as u32, 0), 1);
+            let out = run_word_then(ctx, "z**", &[]);
+            assert_eq!(out.output, "z*");
+            assert_eq!(out.preedit, "");
+            sekka_context_free(ctx);
+        }
+    }
+
+    #[test]
+    fn query_matches_production_for_the_symbol_rule_keys() {
+        unsafe {
+            for (word, key) in [
+                ("z", b'/'),
+                ("", b'/'),
+                ("ka", b'/'),
+                ("", b'('),
+                ("z", b'*'),
+                ("xz", b'('),
+            ] {
+                let ctx = sekka_context_new();
+                run_word_then(ctx, word, &[]);
+                let query = sekka_context_query_key(ctx, key as u32, 0, 0);
+                let consumed = sekka_context_handle_key(ctx, key as u32, 0, 0);
+                let forwarded = sekka_context_take_forward_key(ctx);
+                let expected = if consumed == 0 {
+                    SEKKA_KEY_PASS
+                } else if forwarded != 0 {
+                    SEKKA_KEY_COMMIT_AND_FORWARD
+                } else {
+                    SEKKA_KEY_EAT
+                };
+                assert_eq!(query, expected, "{:?} then {:?}", word, key as char);
+                sekka_context_free(ctx);
+            }
         }
     }
 }
