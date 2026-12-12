@@ -31,15 +31,17 @@ pub struct ImmutableFileDict {
 impl ImmutableFileDict {
     /// Opens the immutable-format dictionary file at `path` as a read-only mmap.
     ///
-    /// With `File::open` (read-only), `ErrorKind::NotFound` becomes
-    /// `DictError::NotFound` and any other I/O error becomes `DictError::IoError`.
+    /// The file is opened read-only (on Windows with the share mode
+    /// `FILE_SHARE_READ` only, see [`open_read_only`]); `ErrorKind::NotFound`
+    /// becomes `DictError::NotFound` and any other I/O error becomes
+    /// `DictError::IoError`.
     /// Immediately after mapping, `dict_format::validate` runs and
     /// `DictError::CorruptFormat` is returned on failure (no offset value is used
     /// before that validation passes). Unlike sled, this never creates an empty
     /// dictionary for a path that does not exist (D-64).
     pub fn open(path: impl AsRef<Path>) -> Result<Self, DictError> {
         let path = path.as_ref().to_path_buf();
-        let file = File::open(&path).map_err(|e| {
+        let file = open_read_only(&path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 DictError::NotFound(path.clone())
             } else {
@@ -60,6 +62,13 @@ impl ImmutableFileDict {
         // possible future measures). Other callers of this library function
         // (tests, `sekka-dict-tool` and so on) are responsible for satisfying the
         // no-rewrite-while-mapped precondition themselves.
+        // On Windows the file is opened with the share mode `FILE_SHARE_READ`
+        // only (`open_read_only`), and Windows checks the share mode of every
+        // later open against the handles that are still open: while `_file` is
+        // held (it outlives the mapping, see the field order of the struct), no
+        // other process or thread can open the file for writing, and it can be
+        // neither replaced (renamed over or away) nor deleted. Other readers can
+        // still open and map it.
         let mmap = unsafe { Mmap::map(&file) }.map_err(DictError::IoError)?;
         dict_format::validate(&mmap[..])?;
         Ok(Self {
@@ -72,6 +81,30 @@ impl ImmutableFileDict {
     fn view(&self) -> DictView<'_> {
         DictView::new(&self.mmap[..])
     }
+}
+
+/// `FILE_SHARE_READ`: later opens of the file may read it, but none may write,
+/// rename or delete it while this handle is open
+#[cfg(windows)]
+const FILE_SHARE_READ: u32 = 0x1;
+
+/// Opens `path` read-only, sharing it only with other readers.
+///
+/// Windows' default share mode would let another process write, rename or
+/// delete the file while it is mapped; `FILE_SHARE_READ` refuses all three.
+#[cfg(windows)]
+fn open_read_only(path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+}
+
+/// Opens `path` read-only.
+#[cfg(not(windows))]
+fn open_read_only(path: &Path) -> std::io::Result<File> {
+    File::open(path)
 }
 
 impl Dictionary for ImmutableFileDict {
@@ -352,5 +385,92 @@ mod tests {
             after.modified().expect("failed to get the mtime"),
             "save should not change the modification time (the default implementation does nothing)"
         );
+    }
+    /// E13: on Windows, a mapped dictionary is shared with readers only
+    #[cfg(windows)]
+    mod e13_windows_share_mode {
+        use super::*;
+        use std::fs::OpenOptions;
+
+        /// Writes the mini dictionary and a second one beside it
+        fn two_dicts(dir: &Path) -> (PathBuf, PathBuf) {
+            let path = create_test_dict(dir, &mini_dict_entries());
+            let other = dir.join("other.dict");
+            write_dict(&other, &mini_dict_entries()).expect("write_dict failed");
+            (path, other)
+        }
+
+        #[test]
+        fn e13_opening_a_mapped_dictionary_for_writing_fails() {
+            let tmp = tempfile::tempdir().expect("failed to create a temporary directory");
+            let (path, _) = two_dicts(tmp.path());
+            let dict = ImmutableFileDict::open(&path).expect("failed to open the dictionary");
+            assert!(
+                OpenOptions::new().write(true).open(&path).is_err(),
+                "a mapped dictionary was opened for writing"
+            );
+            assert!(
+                OpenOptions::new().append(true).open(&path).is_err(),
+                "a mapped dictionary was opened for appending"
+            );
+            drop(dict);
+            OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .expect("after drop the dictionary can be opened for writing");
+        }
+
+        #[test]
+        fn e13_replacing_a_mapped_dictionary_fails() {
+            let tmp = tempfile::tempdir().expect("failed to create a temporary directory");
+            let (path, other) = two_dicts(tmp.path());
+            let moved = tmp.path().join("moved.dict");
+            let dict = ImmutableFileDict::open(&path).expect("failed to open the dictionary");
+            assert!(
+                std::fs::rename(&other, &path).is_err(),
+                "another dictionary replaced a mapped one"
+            );
+            assert!(
+                std::fs::rename(&path, &moved).is_err(),
+                "a mapped dictionary was renamed away"
+            );
+            assert_eq!(dict.lookup("にほんご").unwrap()[0].word, "日本語");
+            drop(dict);
+            std::fs::rename(&path, &moved).expect("after drop the dictionary can be renamed");
+            std::fs::rename(&other, &path).expect("after drop the name can be replaced");
+        }
+
+        #[test]
+        fn e13_deleting_a_mapped_dictionary_fails() {
+            let tmp = tempfile::tempdir().expect("failed to create a temporary directory");
+            let (path, _) = two_dicts(tmp.path());
+            let dict = ImmutableFileDict::open(&path).expect("failed to open the dictionary");
+            assert!(
+                std::fs::remove_file(&path).is_err(),
+                "a mapped dictionary was deleted"
+            );
+            assert!(path.exists());
+            drop(dict);
+            std::fs::remove_file(&path).expect("after drop the dictionary can be deleted");
+            assert!(!path.exists());
+        }
+
+        #[test]
+        fn e13_a_second_reader_opens_a_mapped_dictionary() {
+            let tmp = tempfile::tempdir().expect("failed to create a temporary directory");
+            let (path, _) = two_dicts(tmp.path());
+            let first = ImmutableFileDict::open(&path).expect("failed to open the dictionary");
+            let second = ImmutableFileDict::open(&path).expect("a second reader could not open it");
+            File::open(&path).expect("a plain read-only open failed");
+            assert_eq!(first.lookup("にほんご").unwrap()[0].word, "日本語");
+            assert_eq!(second.lookup("にほんご").unwrap()[0].word, "日本語");
+            drop(first);
+            assert!(
+                std::fs::remove_file(&path).is_err(),
+                "the second reader still holds the dictionary"
+            );
+            drop(second);
+            std::fs::remove_file(&path).expect("after both drops the dictionary can be deleted");
+        }
     }
 }
