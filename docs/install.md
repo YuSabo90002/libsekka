@@ -12,7 +12,7 @@
 ### Nix・NixOS
 
 このリポジトリの flake の `packages.x86_64-linux.default` が libsekka を出す
-（`lib/libsekka.so.0.14`、`lib/pkgconfig/sekka.pc`、`include/sekka/sekka.h`、
+（`lib/libsekka.so.0.15`、`lib/pkgconfig/sekka.pc`、`include/sekka/sekka.h`、
 `bin/sekka-dict-tool`）。x86_64-linux 以外のシステムには出力が無い。
 
 ```sh
