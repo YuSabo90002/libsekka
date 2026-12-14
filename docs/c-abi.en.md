@@ -89,6 +89,17 @@ and Super `0x40`.
   tap's release is `SEKKA_KEY_EAT`). A held Space, a pending sticky key and the preedit do not
   change. A new context starts with it off, and fcitx5-sekka does not call it. Returns 1 when
   applied; 0 for NULL or on panic.
+- `int sekka_context_set_selection_keys_v2(SekkaContextFfi *ctx, const char *keys);`
+  — sets the candidate selection keys like `sekka_context_set_selection_keys`, but also accepts
+  symbols. `keys` is 1 to 10 characters, each a lowercase letter (`a`-`z`), a digit (`0`-`9`) or
+  a printable ASCII symbol (0x21 to 0x7E other than a letter or a digit), with no repeats
+  (`asdfjkl;`, `aoeuhtns`); the order is the label order and the length the page size.
+  Uppercase letters, Space and non-ASCII bytes are rejected. A symbol selection key picks a
+  candidate only while the candidate window is open; outside it the key keeps its usual meaning.
+  While the window is open a selection key comes before the hint key, and a selection key that
+  is not a letter also comes before sticky shift and SandS (a pending sticky key is dropped, a
+  held Space counts as used). Returns 1 when applied; 0 for NULL, a rejected value or on panic,
+  and the previous keys then stay. `sekka_context_set_selection_keys` is unchanged.
 
 ### Candidate pages and labels
 

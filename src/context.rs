@@ -562,7 +562,8 @@ impl SekkaContext {
     /// Sets the keys that pick a candidate in the candidate window (M013)
     ///
     /// `keys` lists the labels in order and their number is the page size. The
-    /// caller validates it (`key_options::is_valid_selection_keys`); an empty
+    /// caller validates it (`key_options::is_valid_selection_keys` or
+    /// `key_options::is_valid_selection_keys_with_symbols`); an empty
     /// `keys` is ignored so the page size never becomes zero. Also applies to
     /// every word-registration step in progress. Nothing else changes: the
     /// romaji, the candidates and the selected index stay as they are.

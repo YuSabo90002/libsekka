@@ -77,6 +77,16 @@ pkg-config の `sekka`（`sekka.pc`）を置くので、`pkg-config --cflags --l
   `sekka_context_query_key` も同じ設定で答える（on の SandS のタップの離しは `SEKKA_KEY_EAT`）。
   押されたままの Space・保留の sticky のキー・プリエディットは変えない。新しいコンテキストは
   off で、fcitx5-sekka は呼ばない。適用したら 1、NULL・パニックは 0。
+- `int sekka_context_set_selection_keys_v2(SekkaContextFfi *ctx, const char *keys);`
+  — `sekka_context_set_selection_keys` と同じく候補の選択キーを決めるが、記号も受け付ける。
+  `keys` は 1〜10 文字で、各文字は英小文字（`a`〜`z`）・数字（`0`〜`9`）・記号（0x21〜0x7E の
+  うち英字・数字以外の印字できる ASCII）のどれかで、重ねない（`asdfjkl;`・`aoeuhtns`）。並びが
+  ラベルの順、文字数が1ページの件数。大文字・スペース・ASCII でないバイトは受け付けない。記号の
+  選択キーが候補を選ぶのは候補ウィンドウが開いている間だけで、外ではそのキーの今の働きのまま。
+  ウィンドウが開いている間は選択キーがヒントのキーより先で、英字でない選択キーは sticky shift と
+  SandS よりも先（保留の sticky のキーは捨て、押されたままの Space は使われたものとする）。
+  適用したら 1。NULL・受け付けない値・パニックは 0 で、前のキーが残る。
+  `sekka_context_set_selection_keys` は変わらない。
 
 ### 候補のページとラベル
 

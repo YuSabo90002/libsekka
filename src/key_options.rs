@@ -70,6 +70,31 @@ pub fn is_valid_selection_keys(keys: &[u8]) -> bool {
         && keys.iter().enumerate().all(|(i, b)| !keys[..i].contains(b))
 }
 
+/// Whether `byte` may be one of the keys that pick a candidate, symbols
+/// included
+///
+/// A lowercase ASCII letter (`a`-`z`), a digit (`0`-`9`), or a printable ASCII
+/// symbol from `!` (0x21) to `~` (0x7E) that is neither a letter nor a digit.
+/// Uppercase letters, Space and everything outside printable ASCII are not.
+fn is_selection_key_byte(byte: u8) -> bool {
+    byte.is_ascii_lowercase() || byte.is_ascii_digit() || is_valid_sticky_keysym(u32::from(byte))
+}
+
+/// Whether `keys` is accepted as the keys that pick a candidate, symbols
+/// included (`sekka_context_set_selection_keys_v2`)
+///
+/// Accepts 1 to `MAX_SELECTION_KEYS` characters, each a lowercase ASCII letter
+/// (`a`-`z`), a digit (`0`-`9`) or a printable ASCII symbol (0x21 to 0x7E other
+/// than a letter or a digit), with no character repeated. Uppercase letters,
+/// Space and non-ASCII bytes are rejected. The order of the characters is the
+/// order of the labels, and their number is the page size. Every value
+/// `is_valid_selection_keys` accepts is accepted here too.
+pub fn is_valid_selection_keys_with_symbols(keys: &[u8]) -> bool {
+    (1..=MAX_SELECTION_KEYS).contains(&keys.len())
+        && keys.iter().all(|&b| is_selection_key_byte(b))
+        && keys.iter().enumerate().all(|(i, b)| !keys[..i].contains(b))
+}
+
 /// The options set by the frontend
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct KeyOptions {
@@ -199,6 +224,19 @@ impl KeyState {
     pub fn clear(&mut self) {
         self.space_held = false;
         self.space_used = false;
+        self.sticky_pending = false;
+    }
+
+    /// Lets a press be handled without rewriting, as a candidate window
+    /// selection key that comes before SandS and sticky shift
+    ///
+    /// A held Space counts as used (its release types nothing), and a pending
+    /// sticky key is dropped without being typed. SandS and the sticky shift
+    /// key otherwise stay as they are.
+    pub fn yield_to_selection(&mut self) {
+        if self.space_held {
+            self.space_used = true;
+        }
         self.sticky_pending = false;
     }
 
@@ -349,6 +387,57 @@ mod tests {
         assert!(!is_valid_selection_keys(b"as;d"));
         assert!(!is_valid_selection_keys(b"asda"));
         assert!(!is_valid_selection_keys(b"as df"));
+    }
+
+    #[test]
+    fn selection_keys_with_symbols_accept_letters_digits_and_symbols() {
+        for keys in [
+            &b"asdfjkl"[..],
+            b"1234567890",
+            b"aoeuhtns",
+            b"asdfjkl;",
+            b"a",
+            b";",
+            b"!\"#$%&'()*",
+            b"+,-./:<=>?",
+            b"@[\\]^_`{|}",
+            b"~",
+        ] {
+            assert!(is_valid_selection_keys_with_symbols(keys), "{:?}", keys);
+        }
+        for keys in [
+            &b""[..],
+            b"abcdefghijk",
+            b"Asdf",
+            b"asdA",
+            b"as df",
+            b" ",
+            b"asda",
+            b";;",
+            b"as\td",
+            b"as\x7f",
+            "あい".as_bytes(),
+            b"a\xe9",
+        ] {
+            assert!(!is_valid_selection_keys_with_symbols(keys), "{:?}", keys);
+        }
+    }
+
+    #[test]
+    fn every_old_selection_keys_value_is_accepted_with_symbols() {
+        for b in 0u8..=0xFF {
+            let keys = [b];
+            if is_valid_selection_keys(&keys) {
+                assert!(is_valid_selection_keys_with_symbols(&keys), "{b:#x}");
+            }
+            let symbol = (0x21..=0x7E).contains(&b) && !b.is_ascii_alphanumeric();
+            let expected = b.is_ascii_lowercase() || b.is_ascii_digit() || symbol;
+            assert_eq!(
+                is_valid_selection_keys_with_symbols(&keys),
+                expected,
+                "{b:#x}"
+            );
+        }
     }
 
     fn process(keysym: u32) -> PressAction {

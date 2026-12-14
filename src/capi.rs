@@ -27,7 +27,8 @@ use crate::key_map::{
     is_lone_modifier_key, key_from_string, keysym_from_windows_key, normalize_key,
 };
 use crate::key_options::{
-    is_valid_hint_keysym, is_valid_selection_keys, KeyState, PressAction, ReleaseAction,
+    is_valid_hint_keysym, is_valid_selection_keys, is_valid_selection_keys_with_symbols, KeyState,
+    PressAction, ReleaseAction, MOD_SHIFT,
 };
 
 /// Helper that recognizes a Ctrl + letter key
@@ -156,7 +157,7 @@ fn is_printable_ascii(keysym: u32) -> bool {
 /// selected candidate and set `forward_key`, the same output as Enter in the
 /// commit display state (the application gets the newline), instead of only
 /// moving it into the commit display state. An unmodified selection key (a
-/// lowercase letter or digit of `SekkaContext::selection_keys`) commits the
+/// lowercase letter, digit or symbol of `SekkaContext::selection_keys`) commits the
 /// candidate at its position on the shown page and is not forwarded; a key
 /// with no candidate at its position is consumed and does nothing
 /// (`select_by_label`). Uppercase letters and keys that are not selection keys
@@ -247,7 +248,8 @@ fn handle_selecting_key(
     }
 
     // M013: a selection key picks a candidate on the shown page. The keysym of
-    // a lowercase letter or a digit is its ASCII code point.
+    // a lowercase letter, a digit or a printable ASCII symbol is its ASCII
+    // code point.
     if is_selection_keysym(ctx.selection_keys(), keysym) {
         let consumed = ctx.select_by_label(keysym as u8 as char);
         debug_assert!(
@@ -261,6 +263,10 @@ fn handle_selecting_key(
 }
 
 /// Whether `keysym` is one of the selection keys `keys` (M013)
+///
+/// Selection keys are printable ASCII (letters, digits and, through
+/// `sekka_context_set_selection_keys_v2`, symbols), whose keysyms are their
+/// ASCII code points; no keysym from 0x80 up is a selection key.
 fn is_selection_keysym(keys: &[char], keysym: u32) -> bool {
     keysym < 0x80 && keys.contains(&(keysym as u8 as char))
 }
@@ -1094,17 +1100,84 @@ pub unsafe extern "C" fn sekka_context_set_selection_keys(
     catch_unwind(std::panic::AssertUnwindSafe(|| {
         let ctx = unsafe { &mut *ctx };
         let bytes = unsafe { CStr::from_ptr(keys) }.to_bytes();
-        if !is_valid_selection_keys(bytes) {
-            return 0;
-        }
-        // Accepted keys are ASCII, so this never fails.
-        let Ok(keys) = std::str::from_utf8(bytes) else {
-            return 0;
-        };
-        ctx.ctx.set_selection_keys(keys);
-        1
+        set_selection_keys_if(ctx, bytes, is_valid_selection_keys)
     }))
     .unwrap_or(0)
+}
+
+/// Sets the keys that pick a candidate in the candidate window, symbols
+/// included
+///
+/// The same as `sekka_context_set_selection_keys`, except for the characters
+/// it accepts: besides the lowercase letters and the digits, any printable
+/// ASCII symbol (0x21 to 0x7E other than a letter or a digit) may be a
+/// selection key, such as `;` in `"asdfjkl;"`. Every value the older function
+/// accepts is accepted here too, with the same effect.
+///
+/// A symbol selection key picks a candidate only while the candidate window is
+/// open; outside it the key keeps its usual meaning (romaji, the separator, the
+/// symbol rules). While the window is open a selection key comes first:
+/// - before the hint key, when they are the same character (the hint after a
+///   conversion is not started; in the commit display state the hint key works
+///   as before);
+/// - before sticky shift and SandS, for a selection key that is not a letter: a
+///   press of the sticky shift key picks a candidate instead of becoming
+///   pending, a sticky key already pending is dropped without being typed, and
+///   a held SandS Space counts as used (its release types nothing). A letter
+///   selection key is still read as uppercase while a Space is held or a
+///   sticky key is pending, as Shift + that letter would be, and so does not
+///   pick a candidate. The same holds when the candidate window is that of
+///   the innermost word-registration step.
+///
+/// A symbol typed with Shift (such as `:`) picks a candidate when it arrives
+/// as that symbol's keysym, with or without the Shift bit.
+///
+/// # Arguments
+/// * `ctx` - pointer to the input context
+/// * `keys` - NUL-terminated ASCII string of 1 to 10 characters, each a
+///   lowercase letter (`a`-`z`), a digit (`0`-`9`) or a printable ASCII symbol
+///   other than Space, with no repeats. Uppercase letters, Space and non-ASCII
+///   bytes are rejected.
+///
+/// # Returns
+/// 1 when the keys were applied. 0 for a NULL `ctx` or `keys`, a value that is
+/// not accepted, or on panic; the previous keys then stay in effect.
+///
+/// # Safety
+/// `ctx` must be NULL or an unfreed pointer returned by `sekka_context_new`.
+/// `keys` must be NULL or point to a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_context_set_selection_keys_v2(
+    ctx: *mut SekkaContextFfi,
+    keys: *const c_char,
+) -> c_int {
+    if ctx.is_null() || keys.is_null() {
+        return 0;
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = unsafe { &mut *ctx };
+        let bytes = unsafe { CStr::from_ptr(keys) }.to_bytes();
+        set_selection_keys_if(ctx, bytes, is_valid_selection_keys_with_symbols)
+    }))
+    .unwrap_or(0)
+}
+
+/// The body of both selection-key setters: applies `bytes` when `accepts`
+/// accepts it, and returns 1, or returns 0 and changes nothing
+fn set_selection_keys_if(
+    ctx: &mut SekkaContextFfi,
+    bytes: &[u8],
+    accepts: fn(&[u8]) -> bool,
+) -> c_int {
+    if !accepts(bytes) {
+        return 0;
+    }
+    // Accepted keys are ASCII, so this never fails.
+    let Ok(keys) = std::str::from_utf8(bytes) else {
+        return 0;
+    };
+    ctx.ctx.set_selection_keys(keys);
+    1
 }
 
 /// Frees a string allocated for the C side
@@ -1205,6 +1278,14 @@ fn process_key_event(
         return 0;
     }
 
+    // A selection key that is not a letter comes before SandS and sticky
+    // shift while the candidate window is open (see
+    // `sekka_context_set_selection_keys_v2`).
+    if selection_key_comes_first(&ctx.ctx, keysym, modifiers) {
+        ctx.keys.yield_to_selection();
+        return process_press(ctx, keysym, modifiers & !MOD_SHIFT);
+    }
+
     // M010: SandS and sticky shift rewrite the press first. With both
     // disabled this is always `Process` with the same keysym and no sticky
     // key; only the Shift bit is removed, which nothing below reads.
@@ -1228,6 +1309,24 @@ fn process_key_event(
             }
         }
     }
+}
+
+/// Whether this press is a candidate window selection key that is handled
+/// before SandS and sticky shift rewrite it
+///
+/// True when the active step (the innermost word-registration step while
+/// registering) is in the Selecting state, the press has no Ctrl, Alt or Super
+/// (Shift is allowed, for a symbol typed with Shift), and `keysym` is one of
+/// that step's selection keys and not an ASCII letter. A letter is left to
+/// SandS and sticky shift, which read it as uppercase only while a Space is
+/// held or a sticky key is pending; otherwise it reaches the candidate window
+/// unchanged.
+fn selection_key_comes_first(ctx: &SekkaContext, keysym: u32, modifiers: u32) -> bool {
+    let active = ctx.active();
+    active.state() == ConversionState::Selecting
+        && (modifiers & (MOD_CTRL | MOD_ALT | MOD_SUPER)) == 0
+        && !(keysym < 0x80 && (keysym as u8).is_ascii_alphabetic())
+        && is_selection_keysym(active.selection_keys(), keysym)
 }
 
 /// The existing handling of one key press, after SandS and sticky shift
@@ -7129,23 +7228,27 @@ mod tests {
 
         let modifier_sets = [0u32, MOD_CTRL, MOD_ALT, MOD_SUPER, MOD_CTRL | MOD_ALT];
 
-        for &keysym in &keysyms {
-            for &modifiers in &modifier_sets {
-                let mut c = SekkaContext::new();
-                c.process_key('K', false);
-                c.process_key('a', false);
-                c.process_key('\0', true);
-                c.process_key('\0', true);
-                assert_eq!(c.state(), ConversionState::Selecting);
+        // The default keys, and keys with symbols (`sekka_context_set_selection_keys_v2`).
+        for keys in ["asdfjkl", "asdf;:,./", "!\"#$%&'()*", "+-<=>?@[\\]"] {
+            for &keysym in &keysyms {
+                for &modifiers in &modifier_sets {
+                    let mut c = SekkaContext::new();
+                    c.set_selection_keys(keys);
+                    c.process_key('K', false);
+                    c.process_key('a', false);
+                    c.process_key('\0', true);
+                    c.process_key('\0', true);
+                    assert_eq!(c.state(), ConversionState::Selecting);
 
-                let mut forward = false;
-                let expected = handle_selecting_key(&mut c, &mut forward, keysym, modifiers);
-                let actual = is_selecting_table_key(c.selection_keys(), keysym, modifiers);
-                assert_eq!(
-                    actual, expected,
-                    "keysym={:#x} modifiers={:#x}",
-                    keysym, modifiers
-                );
+                    let mut forward = false;
+                    let expected = handle_selecting_key(&mut c, &mut forward, keysym, modifiers);
+                    let actual = is_selecting_table_key(c.selection_keys(), keysym, modifiers);
+                    assert_eq!(
+                        actual, expected,
+                        "keys={:?} keysym={:#x} modifiers={:#x}",
+                        keys, keysym, modifiers
+                    );
+                }
             }
         }
     }
@@ -11850,6 +11953,328 @@ mod tests {
                 };
                 assert_eq!(query, expected, "{:?} then {:?}", word, key as char);
                 sekka_context_free(ctx);
+            }
+        }
+    }
+
+    // === Selection keys with symbols (`sekka_context_set_selection_keys_v2`) ===
+
+    /// A context on the 12 words of かんじ with the given selection keys (v2)
+    unsafe fn paging_context_with_keys(keys: &CStr) -> RealDictHandles {
+        unsafe {
+            let handles = context_with_real_dicts(&paging_dict_entries());
+            assert_eq!(
+                sekka_context_set_selection_keys_v2(handles.ctx, keys.as_ptr()),
+                1,
+                "{:?}",
+                keys
+            );
+            handles
+        }
+    }
+
+    #[test]
+    fn set_selection_keys_v2_accepts_symbols_and_rejects_the_rest() {
+        unsafe {
+            assert_eq!(
+                sekka_context_set_selection_keys_v2(ptr::null_mut(), c"asdfjkl;".as_ptr()),
+                0
+            );
+            let ctx = sekka_context_new();
+            assert_eq!(sekka_context_set_selection_keys_v2(ctx, ptr::null()), 0);
+            for (accepted, expected) in [
+                (c"asdfjkl;", "asdfjkl;"),
+                (c"aoeuhtns", "aoeuhtns"),
+                (c"1234567890", "1234567890"),
+                (c"asdfjkl", "asdfjkl"),
+                (c";:,./", ";:,./"),
+                (c"!\"#$%&'()*", "!\"#$%&'()*"),
+            ] {
+                assert_eq!(
+                    sekka_context_set_selection_keys_v2(ctx, accepted.as_ptr()),
+                    1,
+                    "{:?}",
+                    accepted
+                );
+                let keys: String = (&*ctx).ctx.selection_keys().iter().collect();
+                assert_eq!(keys, expected);
+            }
+            assert_eq!(
+                sekka_context_set_selection_keys_v2(ctx, c"aoeuhtns".as_ptr()),
+                1
+            );
+            for rejected in [
+                c"",
+                c"Asdf",
+                c"asdF",
+                c"as df",
+                c" ",
+                c"asda",
+                c";;",
+                c"abcdefghij;",
+                c"12345678901",
+                c"as\td",
+                c"a\x7f",
+                c"\xe3\x81\x82",
+                c"a\xe9",
+            ] {
+                assert_eq!(
+                    sekka_context_set_selection_keys_v2(ctx, rejected.as_ptr()),
+                    0,
+                    "{:?}",
+                    rejected
+                );
+                let keys: String = (&*ctx).ctx.selection_keys().iter().collect();
+                assert_eq!(keys, "aoeuhtns", "{:?}", rejected);
+            }
+            // The older function still rejects symbols.
+            assert_eq!(
+                sekka_context_set_selection_keys(ctx, c"asdfjkl;".as_ptr()),
+                0
+            );
+            // Nothing else changes: the romaji typed so far stays.
+            sekka_context_process_key_event(ctx, b'K' as u32, 0, 0);
+            assert_eq!(sekka_context_set_selection_keys_v2(ctx, c"as;".as_ptr()), 1);
+            assert_eq!(preedit_string(ctx), "K");
+            sekka_context_free(ctx);
+        }
+    }
+
+    #[test]
+    fn a_symbol_selection_key_commits_the_candidate_at_its_position() {
+        unsafe {
+            let handles = paging_context_with_keys(c"asdfjkl;");
+            let ctx = handles.ctx;
+            let candidates = open_kanji_window(ctx);
+            assert_eq!(sekka_context_get_page_candidate_count(ctx), 8);
+            let out = run_events(ctx, &[Ev::P(SEMI, 0)]);
+            assert_eq!(out.consumed, vec![1]);
+            assert_eq!(out.forwarded, vec![0]);
+            assert_eq!(out.output, candidates[7]);
+            assert_eq!(out.preedit, "");
+            assert_eq!(sekka_context_get_candidate_count(ctx), 0);
+
+            // The labels and the page size follow the keys, in their order.
+            let handles2 = paging_context_with_keys(c"aoeuhtns");
+            let candidates = open_kanji_window(handles2.ctx);
+            assert_eq!(sekka_context_get_page_candidate_count(handles2.ctx), 8);
+            let out = run_events(handles2.ctx, &[Ev::P(b'u' as u32, 0)]);
+            assert_eq!(out.output, candidates[3]);
+            free_handles(handles2);
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn a_symbol_typed_with_shift_picks_a_candidate() {
+        // A Shift-typed symbol arrives as its own keysym, with or without the
+        // Shift bit; both pick the candidate. With sticky shift on (so the
+        // press takes the path before SandS and sticky shift) the result is
+        // the same.
+        unsafe {
+            for options in [OFF, STICKY, BOTH] {
+                for modifiers in [SHIFT, 0] {
+                    let handles = paging_context_with_keys(c"asdfjkl:");
+                    let ctx = handles.ctx;
+                    let (sands, sticky, trigger) = options;
+                    assert_eq!(
+                        sekka_context_set_key_options(ctx, sands, sticky, trigger),
+                        1
+                    );
+                    let candidates = open_kanji_window(ctx);
+                    let out = run_events(ctx, &[Ev::P(b':' as u32, modifiers)]);
+                    assert_eq!(out.consumed, vec![1]);
+                    assert_eq!(out.forwarded, vec![0]);
+                    assert_eq!(out.output, candidates[7], "{:?} {:#x}", options, modifiers);
+                    free_handles(handles);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_selection_key_equal_to_the_hint_key_selects_only_in_the_window() {
+        unsafe {
+            // In the candidate window: the selection key comes before the hint.
+            let handles = paging_context_with_keys(c"asdfjkl;");
+            let ctx = handles.ctx;
+            assert_eq!(sekka_context_set_hint_key(ctx, SEMI), 1);
+            let candidates = open_kanji_window(ctx);
+            let out = run_events(ctx, &[Ev::P(SEMI, 0)]);
+            assert_eq!(out.consumed, vec![1]);
+            assert_eq!(out.output, candidates[7]);
+            assert_eq!(out.preedit, "");
+            assert!(!(&*ctx).ctx.is_typing_hint_after_conversion());
+
+            // On the staged first candidate: the hint key starts a hint, as before.
+            let out = run_events(ctx, &[Ev::P(b'K' as u32, 0)]);
+            assert_eq!(out.consumed, vec![1]);
+            run_events(ctx, &hint_keys("anji^"));
+            assert_eq!(sekka_context_get_candidate_count(ctx), 0);
+            let out = run_events(ctx, &[Ev::P(SEMI, 0)]);
+            assert_eq!(out.consumed, vec![1]);
+            assert_eq!(out.output, "");
+            assert_eq!(out.preedit, "Kanji;");
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn a_selection_key_equal_to_the_sticky_key_selects_only_in_the_window() {
+        unsafe {
+            let handles = paging_context_with_keys(c"asdfjkl;");
+            let ctx = handles.ctx;
+            assert_eq!(sekka_context_set_key_options(ctx, 0, SEMI, 0), 1);
+            let candidates = open_kanji_window(ctx);
+            let out = run_events(ctx, &[Ev::P(SEMI, 0)]);
+            assert_eq!(out.consumed, vec![1]);
+            assert_eq!(out.forwarded, vec![0]);
+            assert_eq!(out.output, candidates[7]);
+            assert_eq!(out.preedit, "");
+            assert_eq!((&*ctx).keys.pending_sticky_char(), None);
+
+            // Outside the window the key is sticky shift, as before.
+            let out = run_events(ctx, &[Ev::P(SEMI, 0)]);
+            assert_eq!(out.consumed, vec![1]);
+            assert_eq!(out.preedit, ";");
+            let out = run_events(ctx, &[Ev::P(b'k' as u32, 0)]);
+            assert_eq!(out.preedit, "K");
+            sekka_context_reset(ctx);
+
+            // A sticky key already pending in the window (the key became a
+            // selection key while pending) is dropped, and the key selects.
+            assert_eq!(
+                sekka_context_set_selection_keys_v2(ctx, c"asdfjkl".as_ptr()),
+                1
+            );
+            let candidates = open_kanji_window(ctx);
+            let out = run_events(ctx, &[Ev::P(SEMI, 0)]);
+            assert_eq!(out.consumed, vec![1]);
+            assert_eq!((&*ctx).keys.pending_sticky_char(), Some(';'));
+            assert_eq!(
+                sekka_context_set_selection_keys_v2(ctx, c"asdfjkl;".as_ptr()),
+                1
+            );
+            let out = run_events(ctx, &[Ev::P(SEMI, 0)]);
+            assert_eq!(out.consumed, vec![1]);
+            assert_eq!(out.output, candidates[7]);
+            assert_eq!(out.preedit, "");
+            assert_eq!((&*ctx).keys.pending_sticky_char(), None);
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn a_pending_sticky_key_or_held_space_and_a_symbol_selection_key() {
+        unsafe {
+            // A pending sticky key (not a selection key) is dropped by a symbol
+            // selection key, which selects.
+            let handles = paging_context_with_keys(c"asdfjkl,");
+            let ctx = handles.ctx;
+            assert_eq!(sekka_context_set_key_options(ctx, 1, SEMI, 0), 1);
+            let candidates = open_kanji_window(ctx);
+            let out = run_events(ctx, &[Ev::P(SEMI, 0), Ev::P(b',' as u32, 0)]);
+            assert_eq!(out.consumed, vec![1, 1]);
+            assert_eq!(out.forwarded, vec![0, 0]);
+            assert_eq!(out.output, candidates[7]);
+            assert_eq!(out.preedit, "");
+            assert_eq!((&*ctx).keys.pending_sticky_char(), None);
+
+            // A letter selection key after a pending sticky key is uppercase, as
+            // Shift + that letter: the selected candidate is confirmed and the
+            // letter starts new romaji.
+            let candidates = open_kanji_window(ctx);
+            let out = run_events(ctx, &[Ev::P(SEMI, 0), Ev::P(b'a' as u32, 0)]);
+            assert_eq!(out.output, candidates[0]);
+            assert_eq!(out.preedit, "A");
+            sekka_context_reset(ctx);
+
+            // A held SandS Space: a symbol selection key selects and the Space
+            // release then types nothing.
+            let candidates = open_kanji_window(ctx);
+            let out = run_events(ctx, &[Ev::P(SPACE, 0), Ev::P(b',' as u32, 0), Ev::R(SPACE)]);
+            assert_eq!(out.consumed, vec![1, 1, 1]);
+            assert_eq!(out.forwarded, vec![0, 0, 0]);
+            assert_eq!(out.output, candidates[7]);
+            assert_eq!(out.preedit, "");
+
+            // A held SandS Space and a letter selection key: uppercase, as before.
+            let candidates = open_kanji_window(ctx);
+            let out = run_events(ctx, &[Ev::P(SPACE, 0), Ev::P(b'a' as u32, 0), Ev::R(SPACE)]);
+            assert_eq!(out.output, candidates[0]);
+            assert_eq!(out.preedit, "A");
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn a_symbol_selection_key_equal_to_the_sticky_key_selects_in_the_registration_window() {
+        unsafe {
+            let handles = context_with_real_dicts(&paging_dict_entries());
+            let ctx = handles.ctx;
+            assert_eq!(sekka_context_set_key_options(ctx, 0, SEMI, 0), 1);
+            run_events(ctx, &hint_keys("Kanji^"));
+            assert_eq!(
+                sekka_context_process_key_event(ctx, b'r' as u32, CTRL, 0),
+                1
+            );
+            assert_eq!(sekka_context_is_registering(ctx), 1);
+            assert_eq!(
+                sekka_context_set_selection_keys_v2(ctx, c"asdfjkl;".as_ptr()),
+                1
+            );
+            let candidates = open_kanji_window(ctx);
+            let out = run_events(ctx, &[Ev::P(SEMI, 0)]);
+            assert_eq!(out.consumed, vec![1]);
+            assert_eq!(out.forwarded, vec![0]);
+            assert_eq!(out.output, "");
+            assert_eq!(out.preedit, candidates[7]);
+            assert_eq!(sekka_context_is_registering(ctx), 1);
+            assert_eq!(sekka_context_get_candidate_count(ctx), 0);
+            assert_eq!((&*ctx).keys.pending_sticky_char(), None);
+            let out = run_events(ctx, &[Ev::P(RETURN, 0)]);
+            assert_eq!(out.output, candidates[7]);
+            assert_eq!(sekka_context_is_registering(ctx), 0);
+            free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn symbol_selection_keys_change_nothing_outside_the_window() {
+        unsafe {
+            let cases: [(&str, &[Ev]); 6] = [
+                ("ka,", &[]),
+                ("ka.", &[]),
+                ("z.", &[Ev::T]),
+                ("z,", &[Ev::T]),
+                ("ka/", &[]),
+                ("/", &[]),
+            ];
+            for (word, tail) in cases {
+                let expected = fresh_run(word, tail);
+                let ctx = sekka_context_new();
+                assert_eq!(
+                    sekka_context_set_selection_keys_v2(ctx, c"asdf,./;".as_ptr()),
+                    1
+                );
+                let out = run_word_then(ctx, word, tail);
+                assert_eq!(out, expected, "{}", word);
+                sekka_context_free(ctx);
+            }
+            // The staged first candidate (no window): `,` and `.` do what they
+            // did with the default keys.
+            for tail in ["Kanji^,", "Kanji^.", "Kanji^;"] {
+                let outcomes: Vec<Outcome> = [c"asdfjkl", c"asdf,./;"]
+                    .iter()
+                    .map(|keys| {
+                        let handles = paging_context_with_keys(keys);
+                        let out = run_events(handles.ctx, &hint_keys(tail));
+                        free_handles(handles);
+                        out
+                    })
+                    .collect();
+                assert_eq!(outcomes[0], outcomes[1], "{}", tail);
+                assert!(outcomes[0].output.starts_with("漢字"), "{:?}", outcomes[0]);
             }
         }
     }
