@@ -571,8 +571,9 @@ fn build_romaji_rules() -> Vec<RomajiRule> {
     rules
 }
 
-/// The symbol rules: `z` + a key from SKK (ddskk's `skk-rom-kana-base-rule-list`)
-/// and `c` + a digit for the circled numbers (SKKFEP's "丸数" setting)
+/// The symbol rules: `z` + a key and the lone `[` / `]` (the corner brackets of
+/// the kana modes) from SKK (ddskk's `skk-rom-kana-base-rule-list`), and `c` + a
+/// digit for the circled numbers (SKKFEP's "丸数" setting)
 ///
 /// They are not romaji rules: `romaji_to_kana`, `is_strictly_convertible` and the
 /// converter never read them, so a rule inside a longer input stays as typed.
@@ -580,7 +581,7 @@ fn build_romaji_rules() -> Vec<RomajiRule> {
 /// lowercase (`symbol_rule_output`). Left out on purpose: `z;` (`;` is the
 /// default hint key), `zL` (an uppercase letter decides the conversion type),
 /// `z` + Space and `z1` to `z0`.
-pub(crate) const SYMBOL_RULES: [(&str, &str); 28] = [
+pub(crate) const SYMBOL_RULES: [(&str, &str); 30] = [
     ("z,", "\u{2025}"), // ‥
     ("z.", "\u{2026}"), // …
     ("z-", "\u{301C}"), // 〜 (WAVE DASH)
@@ -599,6 +600,8 @@ pub(crate) const SYMBOL_RULES: [(&str, &str); 28] = [
     ("z{", "【"),
     ("z}", "】"),
     ("z*", "※"),
+    ("[", "「"),
+    ("]", "」"),
     ("c1", "①"),
     ("c2", "②"),
     ("c3", "③"),
@@ -818,7 +821,7 @@ mod tests {
 
     // Every symbol rule (SKK's z rules and SKKFEP's circled numbers), written out
     // here rather than read from SYMBOL_RULES so that a changed rule is caught.
-    const EXPECTED_SYMBOL_RULES: [(&str, &str); 28] = [
+    const EXPECTED_SYMBOL_RULES: [(&str, &str); 30] = [
         ("z,", "‥"),
         ("z.", "…"),
         ("z-", "〜"),
@@ -837,6 +840,8 @@ mod tests {
         ("z{", "【"),
         ("z}", "】"),
         ("z*", "※"),
+        ("[", "「"),
+        ("]", "」"),
         ("c1", "①"),
         ("c2", "②"),
         ("c3", "③"),
@@ -887,7 +892,10 @@ mod tests {
 
     #[test]
     fn symbol_rule_output_needs_exactly_one_lowercase_rule() {
-        for input in ["Z.", "zK", "C1", "sorez.", "xz.", "z.a", "z", "c", "-", ""] {
+        for input in [
+            "Z.", "zK", "C1", "sorez.", "xz.", "z.a", "z", "c", "-", "", "[[", "[]", "[a", "a]",
+            "[Kagi]",
+        ] {
             assert_eq!(symbol_rule_output(input), None, "input={:?}", input);
         }
     }

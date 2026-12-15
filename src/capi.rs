@@ -12036,6 +12036,8 @@ mod tests {
                 ("z{", "【"),
                 ("z}", "】"),
                 ("z*", "※"),
+                ("[", "「"),
+                ("]", "」"),
                 ("c1", "①"),
                 ("c0", "⑩"),
             ] {
@@ -12053,6 +12055,31 @@ mod tests {
                 assert_eq!(next.output, symbol, "{}: the next key commits it", word);
                 sekka_context_free(ctx);
             }
+        }
+    }
+
+    /// The corner brackets: `[` Ctrl-J, a word, Ctrl-J, `]` Ctrl-J commits the
+    /// word in 「」 (each piece is committed by the next key, as usual); a `[`
+    /// or `]` with anything else around it and no Ctrl-J stays ASCII.
+    #[test]
+    fn lone_brackets_convert_to_corner_brackets_around_a_word() {
+        unsafe {
+            let ctx = sekka_context_new();
+            let mut events = word_events("[");
+            events.push(Ev::T);
+            events.extend(word_events("ka"));
+            events.push(Ev::T);
+            events.extend(word_events("]"));
+            events.push(Ev::T);
+            events.push(Ev::P(0xFF0D, 0));
+            let out = run_events(ctx, &events);
+            assert_eq!(out.output, "「か」");
+            sekka_context_free(ctx);
+
+            let ctx = sekka_context_new();
+            let out = run_word_then(ctx, "[ka]", &[Ev::P(0xFF0D, 0)]);
+            assert_eq!(out.output, "[ka]");
+            sekka_context_free(ctx);
         }
     }
 
