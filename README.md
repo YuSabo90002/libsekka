@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/sekka.svg" width="128" alt="Sekka"></p>
+
 # libsekka
 
 日本語かな漢字変換ライブラリ（Rust）。[Sekka](https://github.com/kiyoka/sekka)（石火、

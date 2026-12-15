@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/sekka.svg" width="128" alt="Sekka"></p>
+
 # libsekka
 
 A Japanese kana-kanji conversion library in Rust. It implements the conversion model of

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+SPDX-FileCopyrightText: 2026 yuta <yusabo90002@gmail.com>
+
+SPDX-License-Identifier: GPL-3.0-or-later
+
+The Sekka icon. A plain SVG (linear gradient, no scripts) so that every icon
+renderer draws it the same way.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 33.866666 33.866666">
+  <defs>
+    <linearGradient id="background" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="33.866666" y2="33.866666">
+      <stop offset="0" stop-color="#707070"/>
+      <stop offset="0.25" stop-color="#4b4d4e"/>
+      <stop offset="0.5" stop-color="#2d2f31"/>
+      <stop offset="0.75" stop-color="#131516"/>
+      <stop offset="1" stop-color="#000000"/>
+    </linearGradient>
+  </defs>
+  <rect width="33.866665" height="33.866665" rx="6.8791666" ry="6.8791666" fill="url(#background)"/>
+  <path fill="#ff2a2a" transform="matrix(1.0343352,-0.24900661,0.24900661,1.0343352,5.4801872,15.022012)" d="M 2.3183005,17.322854 6.584056,4.8607195 -3.2842589,-3.8638327 9.1778752,0.40192275 17.902427,-9.4663921 13.636672,2.995742 23.504987,11.720294 11.042853,7.4545388 Z"/>
+</svg>
