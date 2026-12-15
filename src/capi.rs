@@ -19,6 +19,7 @@ use std::slice;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::candidate::CandidateKind;
 use crate::context::{ConversionState, RegistrationCursorMove, SekkaContext};
 use crate::dictionary::immutable_dict::ImmutableFileDict;
 use crate::dictionary::user_dict::UserDict;
@@ -305,6 +306,24 @@ fn is_selecting_table_key(selection_keys: &[char], keysym: u32, modifiers: u32) 
         || is_selection_keysym(selection_keys, keysym)
 }
 
+/// The candidate kinds a kind key picks outside the candidate window: Ctrl-U
+/// hiragana, Ctrl-I/Ctrl-K katakana, Ctrl-L half-width and Ctrl-E full-width
+/// alphabet (the same keys as `handle_selecting_key`'s, D-09). `None` for any
+/// other keysym. The caller checks that Ctrl is held.
+fn kind_key_kinds(keysym: u32) -> Option<&'static [CandidateKind]> {
+    if ctrl_letter(keysym, b'u') {
+        Some(&[CandidateKind::Hiragana])
+    } else if ctrl_letter(keysym, b'i') || ctrl_letter(keysym, b'k') {
+        Some(&[CandidateKind::Katakana])
+    } else if ctrl_letter(keysym, b'l') {
+        Some(&[CandidateKind::AlphabetHankaku])
+    } else if ctrl_letter(keysym, b'e') {
+        Some(&[CandidateKind::AlphabetZenkaku])
+    } else {
+        None
+    }
+}
+
 /// Key dispatch during input (the Input state) (D-03/D-12/D-13; D-160 replaces
 /// D-13's BackSpace rule, Phase 9)
 ///
@@ -350,15 +369,18 @@ fn is_selecting_table_key(selection_keys: &[char], keysym: u32, modifiers: u32) 
 /// (nothing staged, or still typing romaji) Ctrl-R falls through unchanged and
 /// keeps D-03's plain Ctrl+letter handling.
 ///
-/// M008: Ctrl-U, Ctrl-I and Ctrl-K in the commit display state switch the staged
-/// candidate to its hiragana (Ctrl-U) or katakana (Ctrl-I/Ctrl-K) candidate without
-/// opening the candidate window (`SekkaContext::restage_hiragana` /
-/// `restage_katakana`). Like Ctrl-R they are judged before the D-12 flush, so
-/// nothing is committed, learned or forwarded; with no candidate of that kind the
-/// key is still consumed and changes nothing. The next key commits the switched
-/// word through the usual flush. The other Ctrl + letter keys (Ctrl-A, Ctrl-L,
-/// Ctrl-E and the rest) keep the D-12 commit-and-forward handling, and outside
-/// the commit display state Ctrl-U/I/K keep D-03's.
+/// M008: the kind keys (`kind_key_kinds`: Ctrl-U hiragana, Ctrl-I/Ctrl-K katakana,
+/// Ctrl-L half-width and Ctrl-E full-width alphabet) in the commit display state
+/// switch the staged candidate to the first candidate of that kind without opening
+/// the candidate window (`SekkaContext::restage_first_of`). On the romaji being
+/// typed they convert it straight to that kind, leaving the same commit display
+/// state as Ctrl-J and then the key (`SekkaContext::convert_buffer_to`). Like
+/// Ctrl-R they are judged before the D-12 flush, so nothing is committed, learned
+/// or forwarded; with no candidate of that kind the key is still consumed and
+/// changes nothing (the romaji stays as typed). The next key commits the word
+/// through the usual flush. The other Ctrl + letter keys (Ctrl-A and the rest)
+/// keep the D-12 commit-and-forward handling, and with nothing staged and no
+/// romaji the kind keys keep D-03's.
 ///
 /// D-185 (Phase 11): a printable ASCII key held with Alt (but neither Ctrl nor
 /// Super) is committed as that character with Alt removed, appended to whatever
@@ -409,17 +431,15 @@ fn dispatch_input(
     }
 
     // M008: switch the staged candidate in place (judged before the D-12 flush,
-    // like Ctrl-R above). `restage_*` returns false outside the commit display
-    // state, and then the key falls through to D-03 unchanged.
-    if ctrl && !other && ctrl_letter(keysym, b'u') && ctx.restage_hiragana() {
-        return 1;
-    }
-    if ctrl
-        && !other
-        && (ctrl_letter(keysym, b'i') || ctrl_letter(keysym, b'k'))
-        && ctx.restage_katakana()
-    {
-        return 1;
+    // like Ctrl-R above). On the romaji being typed, the same keys convert it
+    // straight to that kind, as Ctrl-J and then the key would. Both return false
+    // when neither applies, and then the key falls through to D-03 unchanged.
+    if ctrl && !other {
+        if let Some(kinds) = kind_key_kinds(keysym) {
+            if ctx.restage_first_of(kinds) || ctx.convert_buffer_to(kinds) {
+                return 1;
+            }
+        }
     }
 
     // D-160: BackSpace is judged before the single D-12 flush point below
@@ -600,8 +620,9 @@ fn route_key(
 /// in the active step's current state (D-177)
 ///
 /// Covers Tab, the arrow keys, Home, End, Delete, the F keys, Ctrl + a
-/// letter not in the D-09 table, Ctrl-R/Ctrl-U/Ctrl-I/Ctrl-K with nothing
-/// staged, and every
+/// letter not in the D-09 table, Ctrl-R with nothing staged, the kind keys
+/// (Ctrl-U/Ctrl-I/Ctrl-K/Ctrl-L/Ctrl-E) with nothing staged and no romaji typed,
+/// and every
 /// Alt/Super-modified key - the keys that, outside registration, `dispatch_input`
 /// or `handle_selecting_key`'s own miss-and-fall-through would ultimately
 /// commit and forward (the unmodified arrow keys, Home, End and Delete never
@@ -611,9 +632,9 @@ fn route_key(
 /// (handled by their own dedicated branches below, D-158/D-175), the D-09
 /// table while `active` is in the Selecting state (so the candidate window
 /// keeps working, D-178), Ctrl-R while a candidate is staged (D-171's
-/// recursive entry), and Ctrl-U/Ctrl-I/Ctrl-K while a candidate is staged (M008:
-/// they switch the innermost step's staged candidate to hiragana/katakana, the
-/// same way as outside registration). Alt/Super always forward (D-177: "Alt＋キーも、登録中は
+/// recursive entry), and the kind keys while a candidate is staged or romaji is
+/// typed (M008: they switch the innermost step's staged candidate, or convert its
+/// romaji, to that kind, the same way as outside registration). Alt/Super always forward (D-177: "Alt＋キーも、登録中は
 /// 何もしない"), checked first so it takes priority even inside the
 /// candidate window.
 ///
@@ -634,11 +655,10 @@ fn would_forward_outside_registration(active: &SekkaContext, keysym: u32, modifi
         return false;
     }
     if ctrl {
-        let staged_key = ctrl_letter(keysym, b'r')
-            || ctrl_letter(keysym, b'u')
-            || ctrl_letter(keysym, b'i')
-            || ctrl_letter(keysym, b'k');
-        return !(staged_key && active.has_staged_candidate());
+        if kind_key_kinds(keysym).is_some() {
+            return !(active.has_staged_candidate() || active.has_romaji());
+        }
+        return !(ctrl_letter(keysym, b'r') && active.has_staged_candidate());
     }
     !(keysym == 0xFF08 || is_printable_ascii(keysym))
 }
@@ -7827,12 +7847,11 @@ mod tests {
     }
 
     /// M008 (N1): the other Ctrl + letter keys in the commit display state
-    /// (Ctrl-A, Ctrl-L, Ctrl-E, Ctrl-B) keep D-12: commit the staged word and
-    /// forward the key.
+    /// (Ctrl-A, Ctrl-B) keep D-12: commit the staged word and forward the key.
     #[test]
     fn other_ctrl_letters_in_the_commit_display_state_still_commit_and_forward() {
         unsafe {
-            for keysym in [b'a' as u32, b'l' as u32, b'e' as u32, b'b' as u32] {
+            for keysym in [b'a' as u32, b'b' as u32] {
                 let ctx = make_commit_display_state();
                 let consumed = sekka_context_process_key_event(ctx, keysym, MOD_CTRL, 0);
                 assert_eq!(consumed, 1, "keysym={:#x}", keysym);
@@ -7853,32 +7872,191 @@ mod tests {
         }
     }
 
-    /// M008: outside the commit display state Ctrl-U/I/K keep D-03: with
-    /// romaji being typed they commit it as it is and forward; with nothing
-    /// typed they are unconsumed.
+    /// Ctrl-L and Ctrl-E in the commit display state switch the staged
+    /// candidate to its half-width and full-width alphabet candidate, like
+    /// Ctrl-U/I/K, instead of committing and forwarding: nothing is committed
+    /// or forwarded and the next key commits the switched word.
     #[test]
-    fn ctrl_u_i_k_outside_the_commit_display_state_keep_d03() {
+    fn ctrl_l_e_in_the_commit_display_state_switch_the_staged_candidate() {
         unsafe {
-            for keysym in [b'u' as u32, b'i' as u32, b'k' as u32] {
+            for (keysym, expected) in [(b'l' as u32, "Ka"), (b'e' as u32, "Ｋａ")] {
+                let ctx = make_commit_display_state();
+                let consumed = sekka_context_process_key_event(ctx, keysym, MOD_CTRL, 0);
+                assert_eq!(consumed, 1, "keysym={:#x}", keysym);
+                assert_eq!(take_output(ctx), None, "keysym={:#x}", keysym);
+                assert_eq!(
+                    sekka_context_take_forward_key(ctx),
+                    0,
+                    "keysym={:#x}",
+                    keysym
+                );
+                assert_eq!(preedit_string(ctx), expected, "keysym={:#x}", keysym);
+                assert!((&*ctx).ctx.has_staged_candidate(), "keysym={:#x}", keysym);
+                assert_eq!(sekka_context_get_candidate_count(ctx), 0);
+
+                assert_eq!(sekka_context_process_key_event(ctx, 0xFF0D, 0, 0), 1);
+                assert_eq!(take_output(ctx), Some(expected.to_string()));
+                sekka_context_free(ctx);
+            }
+        }
+    }
+
+    /// The kind keys on the romaji being typed convert it straight to that
+    /// kind, leaving the same commit display state as Ctrl-J and then the key:
+    /// nothing is committed or forwarded, the window stays closed, BackSpace
+    /// reverts to the romaji and the next key commits the word.
+    #[test]
+    fn kind_keys_on_romaji_convert_straight_to_that_kind() {
+        unsafe {
+            for (keysym, expected) in [
+                (b'u' as u32, "か"),
+                (b'i' as u32, "カ"),
+                (b'k' as u32, "カ"),
+                (b'l' as u32, "Ka"),
+                (b'e' as u32, "Ｋａ"),
+            ] {
                 let ctx = sekka_context_new();
                 sekka_context_process_key_event(ctx, b'K' as u32, 0, 0);
                 sekka_context_process_key_event(ctx, b'a' as u32, 0, 0);
                 let consumed = sekka_context_process_key_event(ctx, keysym, MOD_CTRL, 0);
                 assert_eq!(consumed, 1, "keysym={:#x}", keysym);
-                assert_eq!(
-                    take_output(ctx),
-                    Some("Ka".to_string()),
-                    "keysym={:#x}",
-                    keysym
-                );
+                assert_eq!(take_output(ctx), None, "keysym={:#x}", keysym);
                 assert_eq!(
                     sekka_context_take_forward_key(ctx),
-                    1,
+                    0,
                     "keysym={:#x}",
                     keysym
                 );
+                assert_eq!(preedit_string(ctx), expected, "keysym={:#x}", keysym);
+                assert!((&*ctx).ctx.has_staged_candidate(), "keysym={:#x}", keysym);
+                assert_eq!(sekka_context_get_candidate_count(ctx), 0);
+
+                // The next key commits the word, like after Ctrl-J.
+                assert_eq!(sekka_context_process_key_event(ctx, 0xFF0D, 0, 0), 1);
+                assert_eq!(take_output(ctx), Some(expected.to_string()));
+                assert_eq!(sekka_context_take_forward_key(ctx), 1);
                 sekka_context_free(ctx);
 
+                // BackSpace reverts to the romaji (minus its last character).
+                let ctx = sekka_context_new();
+                sekka_context_process_key_event(ctx, b'K' as u32, 0, 0);
+                sekka_context_process_key_event(ctx, b'a' as u32, 0, 0);
+                sekka_context_process_key_event(ctx, keysym, MOD_CTRL, 0);
+                assert_eq!(sekka_context_process_key_event(ctx, 0xFF08, 0, 0), 1);
+                assert_eq!(preedit_string(ctx), "K", "keysym={:#x}", keysym);
+                assert_eq!(take_output(ctx), None);
+                sekka_context_free(ctx);
+            }
+        }
+    }
+
+    /// The kind keys on romaji then Ctrl-J open the candidate window at the
+    /// switched candidate, exactly as Ctrl-J, the kind key and Ctrl-J would.
+    #[test]
+    fn ctrl_j_after_a_kind_key_on_romaji_reselects_from_the_switched_candidate() {
+        unsafe {
+            let direct = sekka_context_new();
+            let via_ctrl_j = sekka_context_new();
+            for ctx in [direct, via_ctrl_j] {
+                sekka_context_process_key_event(ctx, b'k' as u32, 0, 0);
+                sekka_context_process_key_event(ctx, b'a' as u32, 0, 0);
+            }
+            sekka_context_process_key_event(direct, b'i' as u32, MOD_CTRL, 0);
+            sekka_context_trigger(via_ctrl_j);
+            sekka_context_process_key_event(via_ctrl_j, b'i' as u32, MOD_CTRL, 0);
+            assert_eq!(preedit_string(direct), preedit_string(via_ctrl_j));
+
+            for ctx in [direct, via_ctrl_j] {
+                assert_eq!(sekka_context_trigger(ctx), 1);
+            }
+            assert!(sekka_context_get_candidate_count(direct) > 0);
+            assert_eq!(
+                sekka_context_get_candidate_index(direct),
+                sekka_context_get_candidate_index(via_ctrl_j)
+            );
+            assert_eq!(preedit_string(direct), "カ");
+            sekka_context_free(direct);
+            sekka_context_free(via_ctrl_j);
+        }
+    }
+
+    /// With no candidate of that kind, a kind key on the romaji is consumed and
+    /// changes nothing: the romaji stays as typed, nothing is staged, committed
+    /// or forwarded. A lone held `/` is consumed the same way.
+    #[test]
+    fn kind_keys_on_romaji_with_no_such_candidate_change_nothing() {
+        unsafe {
+            for keysym in [b'u' as u32, b'i' as u32, b'k' as u32] {
+                let ctx = sekka_context_new();
+                for ch in "123".chars() {
+                    sekka_context_process_key_event(ctx, ch as u32, 0, 0);
+                }
+                let consumed = sekka_context_process_key_event(ctx, keysym, MOD_CTRL, 0);
+                assert_eq!(consumed, 1, "keysym={:#x}", keysym);
+                assert_eq!(take_output(ctx), None, "keysym={:#x}", keysym);
+                assert_eq!(
+                    sekka_context_take_forward_key(ctx),
+                    0,
+                    "keysym={:#x}",
+                    keysym
+                );
+                assert_eq!(preedit_string(ctx), "123", "keysym={:#x}", keysym);
+                assert!(!(&*ctx).ctx.has_staged_candidate(), "keysym={:#x}", keysym);
+                sekka_context_free(ctx);
+            }
+            for keysym in [
+                b'u' as u32,
+                b'i' as u32,
+                b'k' as u32,
+                b'l' as u32,
+                b'e' as u32,
+            ] {
+                let ctx = sekka_context_new();
+                sekka_context_process_key_event(ctx, b'a' as u32, 0, 0);
+                sekka_context_process_key_event(ctx, b'/' as u32, 0, 0);
+                assert_eq!(take_output(ctx), Some("a".to_string()));
+                let consumed = sekka_context_process_key_event(ctx, keysym, MOD_CTRL, 0);
+                assert_eq!(consumed, 1, "keysym={:#x}", keysym);
+                assert_eq!(take_output(ctx), None, "keysym={:#x}", keysym);
+                assert_eq!(preedit_string(ctx), "/", "keysym={:#x}", keysym);
+                sekka_context_free(ctx);
+            }
+        }
+    }
+
+    /// A held `/` is left out of a kind key's conversion, as Ctrl-J leaves it
+    /// out, and BackSpace puts it back with the romaji.
+    #[test]
+    fn kind_key_after_a_held_slash_converts_only_what_follows_it() {
+        unsafe {
+            let ctx = sekka_context_new();
+            for ch in "a/ka".chars() {
+                sekka_context_process_key_event(ctx, ch as u32, 0, 0);
+            }
+            assert_eq!(take_output(ctx), Some("a".to_string()));
+            assert_eq!(
+                sekka_context_process_key_event(ctx, b'i' as u32, MOD_CTRL, 0),
+                1
+            );
+            assert_eq!(preedit_string(ctx), "カ");
+            assert_eq!(sekka_context_process_key_event(ctx, 0xFF08, 0, 0), 1);
+            assert_eq!(preedit_string(ctx), "/k");
+            sekka_context_free(ctx);
+        }
+    }
+
+    /// The kind keys with nothing typed and nothing staged keep D-03: they are
+    /// not consumed.
+    #[test]
+    fn kind_keys_with_nothing_typed_are_unconsumed() {
+        unsafe {
+            for keysym in [
+                b'u' as u32,
+                b'i' as u32,
+                b'k' as u32,
+                b'l' as u32,
+                b'e' as u32,
+            ] {
                 let ctx = sekka_context_new();
                 let consumed = sekka_context_process_key_event(ctx, keysym, MOD_CTRL, 0);
                 assert_eq!(consumed, 0, "keysym={:#x}", keysym);
@@ -7979,19 +8157,26 @@ mod tests {
         }
     }
 
-    /// M008 (N9): inside registration with nothing staged in the innermost
-    /// step, Ctrl-U/I/K keep D-177 (consumed, change nothing at all).
+    /// M008 (N9): inside registration with nothing staged and no romaji in the
+    /// innermost step, the kind keys keep D-177 (consumed, change nothing at
+    /// all).
     #[test]
-    fn ctrl_u_i_k_inside_registration_with_nothing_staged_do_nothing() {
+    fn kind_keys_inside_registration_with_nothing_staged_do_nothing() {
         unsafe {
             let ctx = make_commit_display_state();
             assert_eq!(
                 sekka_context_process_key_event(ctx, b'r' as u32, MOD_CTRL, 0),
                 1
             );
-            sekka_context_process_key_event(ctx, b'K' as u32, 0, 0);
+            let before = preedit_string(ctx);
 
-            for keysym in [b'u' as u32, b'i' as u32, b'k' as u32] {
+            for keysym in [
+                b'u' as u32,
+                b'i' as u32,
+                b'k' as u32,
+                b'l' as u32,
+                b'e' as u32,
+            ] {
                 let consumed = sekka_context_process_key_event(ctx, keysym, MOD_CTRL, 0);
                 assert_eq!(consumed, 1, "keysym={:#x}", keysym);
                 assert_eq!(take_output(ctx), None, "keysym={:#x}", keysym);
@@ -8002,9 +8187,40 @@ mod tests {
                     keysym
                 );
                 assert_eq!(sekka_context_is_registering(ctx), 1, "keysym={:#x}", keysym);
-                assert_eq!(preedit_string(ctx), "K", "keysym={:#x}", keysym);
+                assert_eq!(preedit_string(ctx), before, "keysym={:#x}", keysym);
             }
 
+            sekka_context_free(ctx);
+        }
+    }
+
+    /// Inside registration, a kind key on the innermost step's romaji converts
+    /// it straight to that kind in that step (staged, window closed, the word
+    /// being assembled unchanged); the next key puts it into the word.
+    #[test]
+    fn kind_key_on_romaji_inside_registration_converts_the_innermost_step() {
+        unsafe {
+            let ctx = make_commit_display_state();
+            assert_eq!(
+                sekka_context_process_key_event(ctx, b'r' as u32, MOD_CTRL, 0),
+                1
+            );
+            sekka_context_process_key_event(ctx, b'K' as u32, 0, 0);
+            sekka_context_process_key_event(ctx, b'i' as u32, 0, 0);
+            assert_eq!(
+                sekka_context_process_key_event(ctx, b'k' as u32, MOD_CTRL, 0),
+                1
+            );
+            assert_eq!(take_output(ctx), None);
+            assert_eq!(sekka_context_take_forward_key(ctx), 0);
+            assert_eq!(sekka_context_is_registering(ctx), 1);
+            assert_eq!(sekka_context_get_candidate_count(ctx), 0);
+            assert_eq!(preedit_string(ctx), "キ");
+            assert!((&*ctx).ctx.active().has_staged_candidate());
+
+            sekka_context_process_key_event(ctx, b'K' as u32, 0, 0);
+            assert_eq!(preedit_string(ctx), "キK");
+            assert_eq!(take_output(ctx), None);
             sekka_context_free(ctx);
         }
     }
@@ -10365,9 +10581,12 @@ mod tests {
             assert_eq!(sekka_context_trigger(ctx), 1);
             assert_eq!(preedit_string(ctx), "漢字");
 
-            // No trigger key at all (a NULL array is fine for 0).
+            // No trigger key at all (a NULL array is fine for 0): Ctrl-K is the
+            // katakana kind key again and Ctrl-J commits the romaji as it is.
             assert_eq!(sekka_context_set_trigger_keys(ctx, ptr::null(), 0), 1);
             let (_, preedit) = kabi_kanji_then(ctx, kabi_press(0x4B, KABI_CTRL));
+            assert_eq!(preedit, "カンジ");
+            let (_, preedit) = kabi_kanji_then(ctx, kabi_press(0x4A, KABI_CTRL));
             assert_eq!(preedit, "");
             sekka_context_free(ctx);
             free_handles(handles);

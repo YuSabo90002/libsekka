@@ -1041,6 +1041,11 @@ impl SekkaContext {
         self.last_commit.is_some()
     }
 
+    /// Returns whether romaji is being typed (the romaji buffer is not empty)
+    pub fn has_romaji(&self) -> bool {
+        !self.romaji_buffer.is_empty()
+    }
+
     /// Enters word registration (Ctrl-R in the commit display state, D-167)
     ///
     /// Does nothing to this context's own `last_commit` and the rest of its
@@ -1878,7 +1883,9 @@ impl SekkaContext {
     }
 
     /// In the commit display state, switches the staged candidate to the first
-    /// candidate of the given kind without opening the candidate window (M008)
+    /// candidate of the given kind without opening the candidate window (M008:
+    /// Ctrl-U hiragana, Ctrl-I/Ctrl-K katakana; Ctrl-L half-width and Ctrl-E
+    /// full-width alphabet)
     ///
     /// Only `last_commit`'s `index` and `text` (and the preedit) change: nothing is
     /// committed and nothing is learned here. The switched word is committed later
@@ -1894,7 +1901,7 @@ impl SekkaContext {
     /// true in the commit display state (a staged candidate, outside the
     /// Selecting state), whether or not the staged candidate changed; false
     /// otherwise
-    fn restage_first_of(&mut self, kinds: &[CandidateKind]) -> bool {
+    pub fn restage_first_of(&mut self, kinds: &[CandidateKind]) -> bool {
         if self.state != ConversionState::Input {
             return false;
         }
@@ -1924,20 +1931,6 @@ impl SekkaContext {
         true
     }
 
-    /// In the commit display state, switches the staged candidate to the hiragana
-    /// candidate without opening the candidate window (Ctrl-U right after Ctrl-J,
-    /// M008). See `restage_first_of` for the return value.
-    pub fn restage_hiragana(&mut self) -> bool {
-        self.restage_first_of(&[CandidateKind::Hiragana])
-    }
-
-    /// In the commit display state, switches the staged candidate to the katakana
-    /// candidate without opening the candidate window (Ctrl-I/Ctrl-K right after
-    /// Ctrl-J, M008). See `restage_first_of` for the return value.
-    pub fn restage_katakana(&mut self) -> bool {
-        self.restage_first_of(&[CandidateKind::Katakana])
-    }
-
     /// Converts and places the first candidate in the preedit (Ctrl-J with a non-empty
     /// romaji buffer, revised D-08)
     ///
@@ -1959,14 +1952,33 @@ impl SekkaContext {
             return true;
         }
 
+        // Consult the dictionary in every mode and build the hiragana, katakana and
+        // alphabet candidates in upstream's order (D-07).
+        let built = self.build_conversion(self.romaji_to_convert());
+        self.stage_conversion(built);
+
+        true
+    }
+
+    /// The part of the romaji buffer a conversion reads: the buffer without the one
+    /// held `/` at its head (D-221, Phase 15), so the candidates, the reading used
+    /// for registration and learning never contain it
+    fn romaji_to_convert(&self) -> &str {
+        self.romaji_buffer
+            .strip_prefix('/')
+            .unwrap_or(&self.romaji_buffer)
+    }
+
+    /// Stages a conversion built from `romaji_to_convert` (the common second half of
+    /// Ctrl-J and of the kind keys typed on the romaji, `convert_buffer_to`)
+    fn stage_conversion(&mut self, built: BuiltConversion) {
         // M021: converting ends a hint typed after Ctrl-J; Esc on what this
         // stages acts as on any staged candidate.
         self.hint_return = None;
 
-        // D-221 (Phase 15): drop exactly one held `/` before building the candidates,
-        // so the candidates, the reading used for registration and learning never
-        // contain it. `analyze_input` reads the first character and byte offsets, so
-        // this must come first.
+        // D-221 (Phase 15): the held `/` was left out of the candidates; take it off
+        // the buffer here so that `stage_built_candidates` can put it back into the
+        // raw romaji only.
         let held_slash = self.romaji_buffer.starts_with('/');
         if held_slash {
             self.romaji_buffer.remove(0);
@@ -1975,18 +1987,50 @@ impl SekkaContext {
         // Move to the Converting state.
         self.state = ConversionState::Converting;
 
-        // Consult the dictionary in every mode and build the hiragana, katakana and
-        // alphabet candidates in upstream's order (D-07). The second element (D-168)
-        // is kept only for the non-empty-candidates branch below; the empty-candidates
-        // branch has nothing to register (there is no staged word), so it is dropped.
-        let built = self.build_conversion(&self.romaji_buffer);
+        // The reading (D-168) is kept only for the non-empty-candidates branch of
+        // `stage_built_candidates`; the empty-candidates branch has nothing to
+        // register (there is no staged word), so it is dropped there.
         self.candidates = built.candidates;
         self.stage_built_candidates(held_slash, built.reading);
         if let Some(last) = self.last_commit.as_mut() {
             last.unnarrowed = built.unnarrowed;
         }
+    }
 
-        true
+    /// Converts the romaji being typed straight to the first candidate of the given
+    /// kind, as Ctrl-J followed by the kind key would (Ctrl-U/I/K/L/E on the romaji)
+    ///
+    /// In the Input state with romaji in the buffer, builds the same candidates as
+    /// Ctrl-J (`convert_and_stage`) and, when one of them (or, after a hint
+    /// narrowed them, one of the body's candidates before narrowing, M012) is of
+    /// the given kind, stages the conversion and switches it to that candidate
+    /// (`restage_first_of`). The result is exactly the commit display state that
+    /// Ctrl-J and then the kind key leave: the next key commits the word, BackSpace
+    /// reverts to the romaji (D-160) and Ctrl-J opens the candidate window from it.
+    /// With no candidate of that kind, or with only a held `/` in the buffer,
+    /// nothing changes and the romaji stays as typed.
+    ///
+    /// # Returns
+    /// true in the Input state with a non-empty romaji buffer (the key is
+    /// consumed, whether or not anything changed); false otherwise
+    pub fn convert_buffer_to(&mut self, kinds: &[CandidateKind]) -> bool {
+        if self.state != ConversionState::Input || self.romaji_buffer.is_empty() {
+            return false;
+        }
+        if self.romaji_buffer == "/" {
+            return true;
+        }
+        let built = self.build_conversion(self.romaji_to_convert());
+        let has_kind = built
+            .candidates
+            .iter()
+            .chain(built.unnarrowed.iter().flatten())
+            .any(|c| kinds.contains(&c.kind));
+        if !has_kind {
+            return true;
+        }
+        self.stage_conversion(built);
+        self.restage_first_of(kinds)
     }
 
     /// Stages the candidate list that `convert_and_stage` just built (its second half)
@@ -5506,7 +5550,7 @@ mod tests {
 
     #[test]
     fn staged_kana_switch_commits_nothing_and_records_no_learning() {
-        // M008 (N3): restage_hiragana/restage_katakana in the commit display
+        // M008 (N3): restage_first_of in the commit display
         // state only change the staged candidate. Nothing is output at the
         // switch, and the flush that later commits the generated kana records
         // nothing (generated candidates carry no learn_pair), the same as
@@ -5532,10 +5576,10 @@ mod tests {
         }
         assert!(ctx.process_key('\0', true));
         assert_eq!(ctx.get_preedit(), "漢字");
-        assert!(ctx.restage_hiragana());
+        assert!(ctx.restage_first_of(&[CandidateKind::Hiragana]));
         assert_eq!(ctx.get_preedit(), "かんじ");
         assert!(ctx.poll_output().is_none(), "the switch must not commit");
-        assert!(ctx.restage_katakana());
+        assert!(ctx.restage_first_of(&[CandidateKind::Katakana]));
         assert_eq!(ctx.get_preedit(), "カンジ");
         assert!(ctx.poll_output().is_none(), "the switch must not commit");
         assert_eq!(ctx.state(), ConversionState::Input);
