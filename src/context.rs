@@ -1563,6 +1563,15 @@ impl SekkaContext {
         Some(current.cursor_byte() + current.inner.get_preedit().len())
     }
 
+    /// Where the innermost step's own preedit starts inside
+    /// `registration_word()`, as a UTF-8 byte offset (#7): the part of the
+    /// word from here to `registration_cursor_byte_pos()` is what is being
+    /// typed or converted right now, the rest is already assembled. `None`
+    /// outside registration.
+    pub fn registration_segment_start_byte(&self) -> Option<usize> {
+        Some(self.innermost_registration()?.cursor_byte())
+    }
+
     /// The innermost registration step, `None` outside registration
     fn innermost_registration(&self) -> Option<&RegistrationSession> {
         let mut current = self.registration.as_ref()?;

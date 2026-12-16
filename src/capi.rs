@@ -1560,6 +1560,35 @@ pub unsafe extern "C" fn sekka_context_get_preedit_cursor_pos(ctx: *mut SekkaCon
     .unwrap_or(0)
 }
 
+/// Gets where the part being typed or converted starts in the word being
+/// registered (#7)
+///
+/// While registering, `sekka_context_get_preedit` is the word being assembled
+/// in the innermost step. Its part from the returned UTF-8 byte offset up to
+/// `sekka_context_get_preedit_cursor_pos` is that step's own preedit (romaji
+/// being typed, a pending sticky shift key, or the staged or reselected
+/// candidate); the rest of the word is already assembled. The two offsets are
+/// equal when nothing is being typed or converted. Returns -1 when not
+/// registering, for a NULL pointer or on panic.
+///
+/// # Safety
+/// `ctx` must be NULL or an unfreed pointer returned by `sekka_context_new`.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_context_get_registration_segment_start(
+    ctx: *mut SekkaContextFfi,
+) -> c_int {
+    if ctx.is_null() {
+        return -1;
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = unsafe { &*ctx };
+        ctx.ctx
+            .registration_segment_start_byte()
+            .map_or(-1, |start| start as c_int)
+    }))
+    .unwrap_or(-1)
+}
+
 /// The cursor's byte offset in the preedit, before a pending sticky shift key is
 /// added (`registration_cursor_byte_pos` while registering, else the end)
 fn preedit_cursor_byte_pos(ctx: &SekkaContext) -> usize {
@@ -7400,6 +7429,65 @@ mod tests {
             assert!(!output.is_null());
             assert_eq!(CStr::from_ptr(output).to_str().unwrap(), "かく");
             sekka_free_string(output);
+
+            sekka_context_free(ctx);
+        }
+    }
+
+    /// #7: the part of the registration word being typed or converted runs
+    /// from `sekka_context_get_registration_segment_start` to the cursor;
+    /// the assembled rest is outside it. -1 outside registration and for NULL.
+    #[test]
+    fn registration_segment_start_marks_the_part_being_typed() {
+        unsafe {
+            assert_eq!(
+                sekka_context_get_registration_segment_start(std::ptr::null_mut()),
+                -1
+            );
+            let ctx = sekka_context_new();
+            assert_eq!(sekka_context_get_registration_segment_start(ctx), -1);
+            for ch in "Sekka".chars() {
+                sekka_context_process_key_event(ctx, ch as u32, 0, 0);
+            }
+            sekka_context_trigger(ctx);
+            sekka_context_process_key_event(ctx, b'r' as u32, 0x4, 0);
+            assert_eq!(sekka_context_get_registration_segment_start(ctx), 0);
+            assert_eq!(sekka_context_get_preedit_cursor_pos(ctx), 0);
+
+            for ch in "ishi".chars() {
+                sekka_context_process_key_event(ctx, ch as u32, 0, 0);
+            }
+            assert_eq!(preedit_string(ctx), "ishi");
+            assert_eq!(sekka_context_get_registration_segment_start(ctx), 0);
+            assert_eq!(sekka_context_get_preedit_cursor_pos(ctx), 4);
+
+            sekka_context_trigger(ctx);
+            assert_eq!(preedit_string(ctx), "いし");
+            assert_eq!(sekka_context_get_registration_segment_start(ctx), 0);
+            assert_eq!(
+                sekka_context_get_preedit_cursor_pos(ctx),
+                "いし".len() as c_int
+            );
+
+            for ch in "bi".chars() {
+                sekka_context_process_key_event(ctx, ch as u32, 0, 0);
+            }
+            assert_eq!(preedit_string(ctx), "いしbi");
+            assert_eq!(
+                sekka_context_get_registration_segment_start(ctx),
+                "いし".len() as c_int
+            );
+            assert_eq!(
+                sekka_context_get_preedit_cursor_pos(ctx),
+                "いしbi".len() as c_int
+            );
+
+            // Home moves the cursor to the start of the word: the typed romaji
+            // is committed into the word first, so nothing is being typed.
+            sekka_context_process_key_event(ctx, 0xff50, 0, 0);
+            assert_eq!(preedit_string(ctx), "いしbi");
+            assert_eq!(sekka_context_get_registration_segment_start(ctx), 0);
+            assert_eq!(sekka_context_get_preedit_cursor_pos(ctx), 0);
 
             sekka_context_free(ctx);
         }
