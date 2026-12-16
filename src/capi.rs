@@ -2112,7 +2112,8 @@ pub unsafe extern "C" fn sekka_context_is_registering(ctx: *mut SekkaContextFfi)
 /// Gets the outermost registration step's typed reading (D-168/D-170)
 ///
 /// For the application's own input position (client preedit): just the
-/// reading, with no label and no inner-step content. Returns an empty string
+/// reading, with no label and no inner-step content. For okuri-ari input the
+/// stem and the okurigana are joined by `*` (`KaKu` -> 「か*く」). Returns an empty string
 /// (not NULL) when not registering. The caller is responsible for freeing the
 /// returned pointer with `sekka_free_string`. Returns NULL for a NULL pointer
 /// or on panic.
@@ -6318,14 +6319,14 @@ mod tests {
         }
     }
 
-    /// D-169: Ctrl-R on a shape `begin_registration` refuses (okuri-ari here)
+    /// D-169: Ctrl-R on a shape `begin_registration` refuses (a number here)
     /// is consumed and changes nothing, whether pressed from the commit
     /// display state or from inside the candidate window.
     #[test]
     fn ctrl_r_on_a_refused_shape_is_consumed_and_changes_nothing() {
         unsafe {
             let ctx = sekka_context_new();
-            for ch in "KaKu".chars() {
+            for ch in "123".chars() {
                 sekka_context_process_key_event(ctx, ch as u32, 0, 0);
             }
             sekka_context_trigger(ctx);
@@ -7371,6 +7372,39 @@ mod tests {
         }
     }
 
+    /// #5: Ctrl-R on okuri-ari input enters registration with the reading
+    /// 「か*く」, and Enter on the word 「かく」 commits 「かく」, not 「かくく」
+    /// (the okurigana the word ends with is removed before recording and
+    /// added back once).
+    #[test]
+    fn ctrl_r_on_okuri_ari_input_registers_the_stem() {
+        unsafe {
+            let ctx = sekka_context_new();
+            for ch in "KaKu".chars() {
+                sekka_context_process_key_event(ctx, ch as u32, 0, 0);
+            }
+            sekka_context_trigger(ctx);
+
+            let consumed = sekka_context_process_key_event(ctx, b'r' as u32, 0x4, 0);
+            assert_eq!(consumed, 1);
+            assert_eq!(sekka_context_is_registering(ctx), 1);
+            assert_eq!(reg_reading_string(ctx), "か*く");
+
+            for ch in "kaku".chars() {
+                sekka_context_process_key_event(ctx, ch as u32, 0, 0);
+            }
+            sekka_context_trigger(ctx);
+            assert_eq!(sekka_context_process_key_event(ctx, 0xff0d, 0, 0), 1);
+            assert_eq!(sekka_context_is_registering(ctx), 0);
+            let output = sekka_context_poll_output(ctx);
+            assert!(!output.is_null());
+            assert_eq!(CStr::from_ptr(output).to_str().unwrap(), "かく");
+            sekka_free_string(output);
+
+            sekka_context_free(ctx);
+        }
+    }
+
     /// D-171/D-169: Ctrl-R on a shape `begin_registration` refuses, pressed
     /// from inside an already-active registration step, is consumed and
     /// changes nothing at all - in particular it does not open a second,
@@ -7386,7 +7420,7 @@ mod tests {
             sekka_context_trigger(ctx);
             sekka_context_process_key_event(ctx, b'r' as u32, 0x4, 0);
 
-            for ch in "KaKu".chars() {
+            for ch in "123".chars() {
                 sekka_context_process_key_event(ctx, ch as u32, 0, 0);
             }
             sekka_context_trigger(ctx);

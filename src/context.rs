@@ -299,16 +299,129 @@ struct LastCommit {
     /// user-word registration records is what the user actually typed, even
     /// when the staged candidate came from a dictionary entry filed under a
     /// different headword (SymSpell fuzzy match). Non-empty only for
-    /// okuri-nashi `CaseBased` / `HiraganaConvertible` input; empty for
-    /// okuri-ari, `NumberOnly`, `NumberPrefixed` and `Symbol` input (D-169
-    /// refuses registration on those, in a later plan). `confirm` carries this
-    /// value over exactly like `raw_romaji`.
-    reading: String,
+    /// `CaseBased` / `HiraganaConvertible` input (okuri-ari input carries its
+    /// okuri-ari key too, #5); empty for `NumberOnly`, `NumberPrefixed` and
+    /// `Symbol` input (D-169 refuses registration on those). `confirm`
+    /// carries this value over exactly like `raw_romaji`.
+    reading: TypedReading,
     /// The body's candidates before a hint narrowed them (M012), or `None` when
     /// no hint narrowed `candidates`. A switch to a kind the narrowed list does
     /// not have (Ctrl-U, Ctrl-I/Ctrl-K, Ctrl-L, ...) picks it from this list
     /// instead, which then replaces `candidates`. `confirm` carries it over.
     unnarrowed: Option<Vec<Candidate>>,
+}
+
+/// The reading a user-word registration records, as the user typed it (D-168)
+///
+/// Built for `CaseBased` / `HiraganaConvertible` input only; every other
+/// shape leaves it empty (`Default`), and `begin_registration` refuses an
+/// empty one (D-169). Okuri-ari input (`KaKu`, `kanJi`) carries `okuri`: the
+/// word is then recorded under the okuri-ari key of SKK-JISYO.L (stem kana
+/// plus the first letter of the okurigana romaji, as learning records it),
+/// stem only, so that one registration serves every conjugation.
+#[derive(Clone, Default)]
+struct TypedReading {
+    /// The kana of everything typed (stem and okurigana): what a reset
+    /// during registration commits (D-180).
+    kana: String,
+    /// What the registration shows: `kana`, or for okuri-ari input the stem
+    /// kana, `*` and the okurigana kana (「か*く」, the form libskk shows).
+    shown: String,
+    /// The okuri-ari key and okurigana, `None` for okuri-nashi input.
+    okuri: Option<OkuriReading>,
+}
+
+/// The okuri-ari part of a `TypedReading`
+#[derive(Clone)]
+struct OkuriReading {
+    /// The dictionary key the word is recorded under (「かk」).
+    key: String,
+    /// The okurigana kana as typed (「く」, 「べる」, 「った」).
+    kana: String,
+}
+
+impl TypedReading {
+    /// The reading of okuri-nashi input: shown and recorded as typed
+    fn plain(kana: String) -> Self {
+        TypedReading {
+            shown: kana.clone(),
+            kana,
+            okuri: None,
+        }
+    }
+
+    /// The reading of okuri-ari input, or the empty reading when the
+    /// okurigana romaji has no okuri-ari key letter (`okuri_key_suffix`)
+    fn with_okuri(stem_kana: &str, okuri_kana: &str, okuri_romaji: &str) -> Self {
+        let Some(suffix) = okuri_key_suffix(okuri_romaji) else {
+            return TypedReading::default();
+        };
+        TypedReading {
+            kana: format!("{}{}", stem_kana, okuri_kana),
+            shown: format!("{}*{}", stem_kana, okuri_kana),
+            okuri: Some(OkuriReading {
+                key: format!("{}{}", stem_kana, suffix),
+                kana: okuri_kana.to_string(),
+            }),
+        }
+    }
+
+    /// Whether a word can be registered under this reading (D-169): it is
+    /// not empty, and none of its kana is romaji the converter could not turn
+    /// into kana (`Kanj` -> 「かんj」, which would collide with an okuri-ari
+    /// key). For okuri-ari input both the stem and the okurigana count, and
+    /// the stem must not be empty.
+    fn is_registrable(&self) -> bool {
+        if self.kana.is_empty() || self.kana.chars().any(|c| c.is_ascii()) {
+            return false;
+        }
+        match &self.okuri {
+            Some(okuri) => self.kana.len() > okuri.kana.len(),
+            None => true,
+        }
+    }
+
+    /// The dictionary key, the word to record and the text to commit for a
+    /// finished registration of `draft`, or `None` when nothing is left to
+    /// record. Okuri-nashi: `draft` as-is under `kana`. Okuri-ari: the longest
+    /// leading part of the okurigana that `draft` ends with is removed (so
+    /// 「調べる」 and 「調べ」 both record 「調」 for `ShiraBeru`), the stem is
+    /// recorded under the okuri-ari key, and the stem plus the typed
+    /// okurigana is committed.
+    fn registration_of(&self, draft: &str) -> Option<(String, String, String)> {
+        match &self.okuri {
+            None => (!draft.is_empty())
+                .then(|| (self.kana.clone(), draft.to_string(), draft.to_string())),
+            Some(okuri) => {
+                let stem = strip_okurigana(draft, &okuri.kana);
+                (!stem.is_empty()).then(|| {
+                    (
+                        okuri.key.clone(),
+                        stem.to_string(),
+                        format!("{}{}", stem, okuri.kana),
+                    )
+                })
+            }
+        }
+    }
+}
+
+/// Removes from the end of `word` the longest leading part of `okurigana`
+/// that `word` ends with (「調べる」/「べる」 -> 「調」, 「調べ」/「べる」 -> 「調」,
+/// 「解り」/「る」 -> 「解り」). A word that ends with none of it is returned
+/// unchanged, so a stem that merely ends in kana of the same row
+/// (「途切れ」 for `TogireRu`) is kept.
+fn strip_okurigana<'a>(word: &'a str, okurigana: &str) -> &'a str {
+    let ends: Vec<usize> = okurigana
+        .char_indices()
+        .map(|(i, c)| i + c.len_utf8())
+        .collect();
+    for &end in ends.iter().rev() {
+        if let Some(stem) = word.strip_suffix(&okurigana[..end]) {
+            return stem;
+        }
+    }
+    word
 }
 
 /// What a hint key typed after Ctrl-J returns to (M021)
@@ -333,7 +446,7 @@ struct BuiltConversion {
     /// The candidates, narrowed by the hint when one applied
     candidates: Vec<Candidate>,
     /// The typed reading for registration and learning (D-168)
-    reading: String,
+    reading: TypedReading,
     /// The candidates before narrowing, when a hint narrowed them (M012)
     unnarrowed: Option<Vec<Candidate>>,
 }
@@ -389,17 +502,6 @@ pub struct SekkaContext {
     hint_return: Option<HintReturn>,
 }
 
-/// D-169 — only okuri-nashi `CaseBased` / all-lowercase `HiraganaConvertible`
-/// input is accepted; `build_candidate_list_for` already leaves the reading
-/// empty for okuri-ari, `NumberOnly`, `NumberPrefixed` and `Symbol` input; a
-/// reading that still contains ASCII (romaji the converter could not turn
-/// into kana, e.g. `Kanj` -> 「かんj」) has the same headword shape as
-/// SKK-JISYO.L's okuri-ari convention keys (「かk」, D-169's own definition),
-/// would collide with them, and is refused the same way.
-fn is_registrable_reading(reading: &str) -> bool {
-    !reading.is_empty() && !reading.chars().any(|c| c.is_ascii())
-}
-
 /// The label shown in the popup while registering a word (D-170). The
 /// trailing character is a half-width space, matching the plan's
 /// `registration_prompt()` layout (each reading segment already ends in a
@@ -423,7 +525,7 @@ struct RegistrationSession {
     /// The reading being registered (D-168): a copy of `last_commit.reading`
     /// at the moment Ctrl-R was pressed. Never changes for the lifetime of
     /// this step.
-    reading: String,
+    reading: TypedReading,
     /// This step's own input context. Everything the user types while this
     /// step is the innermost one goes through `inner` exactly like ordinary
     /// input; its commits never reach `committed_output` directly (they are
@@ -1062,7 +1164,7 @@ impl SekkaContext {
         let Some(last) = self.last_commit.as_ref() else {
             return false;
         };
-        if !is_registrable_reading(&last.reading) {
+        if !last.reading.is_registrable() {
             return false;
         }
 
@@ -1124,6 +1226,10 @@ impl SekkaContext {
     /// where it was shown). An empty `draft` after
     /// that (REG-05 - nothing was ever typed) leaves the session in place and
     /// returns false, so an empty Enter does not silently exit registration.
+    /// For an okuri-ari reading the okurigana `draft` ends with is removed
+    /// first (`TypedReading::registration_of`); a `draft` that was nothing
+    /// but okurigana is treated as empty. The stem is recorded under the
+    /// okuri-ari key and the stem plus the typed okurigana is committed.
     /// Otherwise this step is consumed: the reading/word pair is recorded
     /// into the first `ReadWrite` dictionary with the same `record_selection`
     /// as an ordinary commit (D-194, Phase 12; v1.3's D-182 was a separate
@@ -1157,29 +1263,23 @@ impl SekkaContext {
             session.insert_at_cursor(&text);
         }
 
-        if session.draft.is_empty() {
+        let Some((key, word, output)) = session.reading.registration_of(&session.draft) else {
             return false;
-        }
-
-        let session = self.registration.take().expect("checked Some above");
-        let RegistrationSession {
-            reading,
-            draft: word,
-            ..
-        } = *session;
+        };
+        self.registration = None;
 
         if let Some(dict) = self
             .dictionaries
             .iter()
             .find(|d| d.mode() == DictionaryMode::ReadWrite)
         {
-            if dict.record_selection(&reading, &word).is_ok() {
+            if dict.record_selection(&key, &word).is_ok() {
                 let _ = dict.save();
             }
         }
 
         self.discard_staged();
-        self.committed_output = Some(word);
+        self.committed_output = Some(output);
         true
     }
 
@@ -1249,7 +1349,7 @@ impl SekkaContext {
         match self.registration.take() {
             Some(session) => {
                 self.discard_staged();
-                self.committed_output = Some(session.reading);
+                self.committed_output = Some(session.reading.kana);
             }
             None => {
                 // M021: a hint typed after Ctrl-J commits the candidate shown
@@ -1412,7 +1512,7 @@ impl SekkaContext {
     pub fn registration_reading(&self) -> Option<&str> {
         self.registration
             .as_ref()
-            .map(|session| session.reading.as_str())
+            .map(|session| session.reading.shown.as_str())
     }
 
     /// The registration popup's label (D-170/D-171): every **nested** step's
@@ -1429,7 +1529,7 @@ impl SekkaContext {
         let mut prompt = String::new();
         let mut current = session.inner.registration.as_ref();
         while let Some(inner_session) = current {
-            prompt.push_str(&inner_session.reading);
+            prompt.push_str(&inner_session.reading.shown);
             prompt.push(' ');
             current = inner_session.inner.registration.as_ref();
         }
@@ -2040,7 +2140,7 @@ impl SekkaContext {
     /// candidate in the preedit with `last_commit` cached. Split out of
     /// `convert_and_stage` only so that the defensive empty-candidates branch can be
     /// exercised by a unit test; the behaviour is unchanged.
-    fn stage_built_candidates(&mut self, held_slash: bool, reading: String) {
+    fn stage_built_candidates(&mut self, held_slash: bool, reading: TypedReading) {
         // Candidate building has finished reading the romaji buffer, so empty it right
         // here (before setting last_commit). That way the invariant "if last_commit is
         // Some then romaji_buffer is empty" (RESEARCH.md Pitfall 2) holds from the moment
@@ -2182,23 +2282,24 @@ impl SekkaContext {
     ///
     /// The second element of the returned tuple is the typed reading for
     /// registration (D-168/D-169, Phase 10): for `CaseBased` /
-    /// `HiraganaConvertible` input with no okurigana it is a copy of
-    /// `full_kana` (the plain kana reading of what the user typed); for
-    /// okuri-ari input in the same two branches, and for every other branch
-    /// (`NumberOnly` / `NumberPrefixed` / `Symbol`), it is empty - none of
-    /// those shapes have a plain kana reading a user dictionary entry could be
-    /// filed under, so registration on them is refused (D-169, a later plan).
+    /// `HiraganaConvertible` input with no okurigana it is `full_kana` (the
+    /// plain kana reading of what the user typed); for okuri-ari input in the
+    /// same two branches it also carries the okuri-ari key the word is
+    /// recorded under (#5); for every other branch (`NumberOnly` /
+    /// `NumberPrefixed` / `Symbol`) it is empty - none of those shapes have a
+    /// kana reading a user dictionary entry could be filed under, so
+    /// registration on them is refused (D-169).
     ///
     /// The romaji is an explicit argument so that the real-time guide builds the
     /// same list as Ctrl-J for the romaji typed so far without touching the buffer
     /// (D-232), and so that a hint body (M012) is built on its own.
-    fn build_candidate_list_for(&self, romaji: &str) -> (Vec<Candidate>, String) {
+    fn build_candidate_list_for(&self, romaji: &str) -> (Vec<Candidate>, TypedReading) {
         // M005: a buffer containing the prefix/suffix marker is looked up as one
         // whole reading before any shape classification (it would otherwise fall
         // into the symbol branch). Registration is not offered for such a reading
         // (D-169 refuses ASCII readings anyway), so the registration reading is empty.
         if romaji.contains(AFFIX_MARKER) {
-            return (self.build_affix_candidates(romaji), String::new());
+            return (self.build_affix_candidates(romaji), TypedReading::default());
         }
         // Symbol rules: they apply only here, to a whole input that is exactly one
         // rule (`z.`, `c1`, ...), never inside a longer input. The symbol comes
@@ -2207,7 +2308,7 @@ impl SekkaContext {
         if let Some(symbol) = symbol_rule_output(romaji) {
             return (
                 self.build_symbol_rule_candidates(romaji, symbol),
-                String::new(),
+                TypedReading::default(),
             );
         }
         match classify_input_shape(romaji) {
@@ -2223,9 +2324,9 @@ impl SekkaContext {
                 };
                 let full_kana = format!("{}{}", stem_kana, okuri_kana);
                 let reading = if okuri_romaji.is_empty() {
-                    full_kana.clone()
+                    TypedReading::plain(full_kana.clone())
                 } else {
-                    String::new()
+                    TypedReading::with_okuri(&stem_kana, &okuri_kana, &okuri_romaji)
                 };
 
                 let mut list =
@@ -2238,11 +2339,18 @@ impl SekkaContext {
                 sort_candidates(&mut list, request.mode);
                 (list, reading)
             }
-            InputShape::NumberOnly => (self.build_number_candidates(romaji), String::new()),
-            InputShape::NumberPrefixed => {
-                (self.build_number_prefixed_candidates(romaji), String::new())
-            }
-            InputShape::Symbol => (self.build_symbol_candidates(romaji), String::new()),
+            InputShape::NumberOnly => (
+                self.build_number_candidates(romaji),
+                TypedReading::default(),
+            ),
+            InputShape::NumberPrefixed => (
+                self.build_number_prefixed_candidates(romaji),
+                TypedReading::default(),
+            ),
+            InputShape::Symbol => (
+                self.build_symbol_candidates(romaji),
+                TypedReading::default(),
+            ),
         }
     }
 
@@ -3329,7 +3437,7 @@ mod tests {
         ctx.romaji_buffer = "kanji".to_string();
         ctx.state = ConversionState::Converting;
         ctx.candidates.clear();
-        ctx.stage_built_candidates(true, String::new());
+        ctx.stage_built_candidates(true, TypedReading::default());
 
         assert_eq!(ctx.poll_output(), Some("/kanji".to_string()));
         assert!(ctx.last_commit.is_none(), "no reselection is available");
@@ -6801,16 +6909,16 @@ mod tests {
 
     // === Word registration entry / cancel (D-167/D-169/D-174/D-179/REG-04/REG-05, Phase 10) ===
 
-    /// D-169: `begin_registration` refuses okuri-ari, `NumberOnly`,
-    /// `NumberPrefixed` and `Symbol` input, and input whose reading still
-    /// contains ASCII (the converter could not turn all of it into kana,
-    /// e.g. `Kanj` -> 「かんj」, which has the same headword shape as
-    /// SKK-JISYO.L's okuri-ari convention keys). Refusing is a no-op: the
+    /// D-169: `begin_registration` refuses `NumberOnly`, `NumberPrefixed`
+    /// and `Symbol` input, and input whose reading still contains ASCII (the
+    /// converter could not turn all of it into kana, e.g. `Kanj` -> 「かんj」,
+    /// which has the same headword shape as SKK-JISYO.L's okuri-ari convention
+    /// keys, or the okurigana of `KanJ` -> 「j」). Refusing is a no-op: the
     /// staged candidate, the preedit and the state are unchanged, and
     /// nothing is committed.
     #[test]
-    fn registration_entry_is_refused_for_okuri_numbers_symbols_and_ascii_readings() {
-        for input in ["KaKu", "kanJi", "123", "2023nen", ".", "Kanj"] {
+    fn registration_entry_is_refused_for_numbers_symbols_and_ascii_readings() {
+        for input in ["123", "2023nen", ".", "Kanj", "KanJ"] {
             let mut ctx = SekkaContext::new();
             for ch in input.chars() {
                 ctx.process_key(ch, false);
@@ -6828,11 +6936,11 @@ mod tests {
             assert!(ctx.poll_output().is_none(), "input={input}");
         }
 
-        // KaKu (okuri-ari): the refusal is also a no-op from inside the
-        // candidate window (D-167 - Ctrl-R is also accepted from Selecting,
-        // and a refused shape there must not move the state either).
+        // A number: the refusal is also a no-op from inside the candidate
+        // window (D-167 - Ctrl-R is also accepted from Selecting, and a
+        // refused shape there must not move the state either).
         let mut ctx = SekkaContext::new();
-        for ch in "KaKu".chars() {
+        for ch in "123".chars() {
             ctx.process_key(ch, false);
         }
         ctx.process_key('\0', true);
@@ -6840,6 +6948,152 @@ mod tests {
         assert_eq!(ctx.state(), ConversionState::Selecting);
         assert!(!ctx.begin_registration());
         assert_eq!(ctx.state(), ConversionState::Selecting);
+    }
+
+    /// #5: okuri-ari input (`KegaSu`, `kanJi`, an okurigana of several kana)
+    /// starts a registration whose reading shows the stem and the okurigana
+    /// joined by `*`, as libskk shows it.
+    #[test]
+    fn registration_entry_accepts_okuri_ari_input_and_shows_the_okurigana_boundary() {
+        for (input, shown) in [
+            ("KegaSu", "けが*す"),
+            ("kanJi", "かん*じ"),
+            ("ShiraBeru", "しら*べる"),
+            ("KaTta", "か*った"),
+        ] {
+            let mut ctx = SekkaContext::new();
+            for ch in input.chars() {
+                ctx.process_key(ch, false);
+            }
+            ctx.process_key('\0', true);
+            assert!(ctx.begin_registration(), "input={input}");
+            assert_eq!(ctx.registration_reading(), Some(shown), "input={input}");
+        }
+    }
+
+    /// #5 (ruling 2A2): the longest leading part of the okurigana a word ends
+    /// with is removed, and nothing else - a word ending in other kana of the
+    /// same row keeps them.
+    #[test]
+    fn strip_okurigana_removes_the_longest_leading_part_of_the_okurigana() {
+        for (word, okurigana, stem) in [
+            ("解", "る", "解"),
+            ("解る", "る", "解"),
+            ("解り", "る", "解り"),
+            ("る", "る", ""),
+            ("調べる", "べる", "調"),
+            ("調べ", "べる", "調"),
+            ("勝った", "った", "勝"),
+            ("勝っ", "った", "勝"),
+            ("感じ", "じ", "感"),
+            ("途切れ", "る", "途切れ"),
+        ] {
+            assert_eq!(
+                strip_okurigana(word, okurigana),
+                stem,
+                "word={word} okurigana={okurigana}"
+            );
+        }
+    }
+
+    /// A context with `dict` and a fresh user dictionary, for the okuri-ari
+    /// registration tests (#5)
+    fn context_with_user_dict(
+        dict: MockDictionary,
+    ) -> (SekkaContext, Arc<UserDict>, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().expect("failed to create a temporary directory");
+        let user_dict = Arc::new(
+            UserDict::open(tmp.path().join("user_dict"))
+                .expect("failed to open the user dictionary"),
+        );
+        let mut ctx = SekkaContext::new();
+        ctx.set_dictionaries(vec![Arc::new(dict), user_dict.clone()]);
+        (ctx, user_dict, tmp)
+    }
+
+    /// #5: a word registered on okuri-ari input is recorded stem only under
+    /// the okuri-ari key (「けがs」), the stem plus the typed okurigana is
+    /// committed, and every conjugation on the same consonant then converts
+    /// to it first.
+    #[test]
+    fn okuri_ari_registration_records_the_stem_under_the_okuri_ari_key() {
+        let mut dict = MockDictionary::new();
+        dict.add_entry("え", "穢");
+        let (mut ctx, user_dict, _tmp) = context_with_user_dict(dict);
+
+        let word = register_word(&mut ctx, "KegaSu", &["E"], true);
+        assert_eq!(word, Some("穢す".to_string()));
+
+        let entries = user_dict.lookup("けがs").expect("lookup failed");
+        assert_eq!(entries.len(), 1, "{:?}", entries);
+        assert_eq!(entries[0].word, "穢");
+
+        for (input, expected) in [("KegaSu", "穢す"), ("KegaSi", "穢し"), ("KegaSe", "穢せ")]
+        {
+            for ch in input.chars() {
+                ctx.process_key(ch, false);
+            }
+            ctx.process_key('\0', true);
+            assert_eq!(ctx.get_preedit(), expected, "input={input}");
+            ctx.flush_last_commit();
+            ctx.poll_output();
+        }
+    }
+
+    /// #5 (ruling 2A2): a word assembled with the okurigana, or with its
+    /// leading part, is recorded without it; a conjugated form that does not
+    /// end with a leading part of the okurigana is recorded as it is.
+    #[test]
+    fn okuri_ari_registration_removes_the_okurigana_the_word_ends_with() {
+        let mut dict = MockDictionary::new();
+        dict.add_entry("けがす", "穢す");
+        dict.add_entry("しらべ", "調べ");
+        dict.add_entry("わかり", "解り");
+        let (mut ctx, user_dict, _tmp) = context_with_user_dict(dict);
+
+        let word = register_word(&mut ctx, "KegaSu", &["Kegasu"], true);
+        assert_eq!(word, Some("穢す".to_string()));
+        let entries = user_dict.lookup("けがs").expect("lookup failed");
+        assert_eq!(entries[0].word, "穢");
+
+        let word = register_word(&mut ctx, "ShiraBeru", &["Shirabe"], true);
+        assert_eq!(word, Some("調べる".to_string()));
+        let entries = user_dict.lookup("しらb").expect("lookup failed");
+        assert_eq!(entries[0].word, "調");
+
+        let word = register_word(&mut ctx, "WakaRu", &["Wakari"], true);
+        assert_eq!(word, Some("解りる".to_string()));
+        let entries = user_dict.lookup("わかr").expect("lookup failed");
+        assert_eq!(entries[0].word, "解り");
+    }
+
+    /// #5: a word that is nothing but the okurigana leaves nothing to record,
+    /// so Enter is refused like an empty word (REG-05) and the registration
+    /// stays; an explicit reset during it commits the plain kana of what was
+    /// typed, without the `*`.
+    #[test]
+    fn okuri_ari_registration_of_only_the_okurigana_is_refused() {
+        let (mut ctx, user_dict, _tmp) = context_with_user_dict(MockDictionary::new());
+
+        for ch in "KegaSu".chars() {
+            ctx.process_key(ch, false);
+        }
+        ctx.process_key('\0', true);
+        assert!(ctx.begin_registration());
+        for ch in "su".chars() {
+            ctx.active_mut().process_key(ch, false);
+        }
+        ctx.active_mut().process_key('\0', true);
+        ctx.absorb_registration_output();
+
+        assert!(!ctx.finish_registration());
+        assert!(ctx.is_registering());
+        assert!(ctx.poll_output().is_none());
+        assert!(user_dict.lookup("けがs").expect("lookup failed").is_empty());
+
+        ctx.finalize_for_reset();
+        assert!(!ctx.is_registering());
+        assert_eq!(ctx.poll_output(), Some("けがす".to_string()));
     }
 
     /// D-169: `begin_registration` accepts okuri-nashi `CaseBased` input
