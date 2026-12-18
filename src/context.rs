@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::dictionary::{DictError, Dictionary, DictionaryMode, RomanKey};
+use crate::dictionary::{DictEntry, DictError, Dictionary, DictionaryMode, RomanKey};
 use crate::fuzzy::{fuzzy_filter_roman, FuzzySearchConfig};
 use crate::hint;
 use crate::kana_romaji::kana_to_hepburn;
@@ -70,6 +70,32 @@ pub enum ConversionState {
     /// candidates of the word just committed (D-06/D-08). The candidate window is
     /// shown only in this state.
     Selecting,
+}
+
+/// The entries `dict` has under `key`, without the words in `hidden` (#9)
+///
+/// A lookup error gives no entries, as the candidate building always treated it.
+fn visible_entries(dict: &dyn Dictionary, key: &str, hidden: &[String]) -> Vec<DictEntry> {
+    let mut entries = dict.lookup(key).unwrap_or_default();
+    if !hidden.is_empty() {
+        entries.retain(|e| !hidden.contains(&e.word));
+    }
+    entries
+}
+
+/// How a deletion names its candidate (#9): the word as shown and its
+/// dictionary reading, an okuri-ari reading (「かんj」) written with `*` in
+/// place of its okurigana letter (「かん*」)
+fn purge_target_text(candidate: &Candidate) -> String {
+    let reading = candidate
+        .learn_pair
+        .as_ref()
+        .map_or(candidate.reading.as_str(), |(reading, _)| reading.as_str());
+    let shown = match reading.strip_suffix(|c: char| c.is_ascii_alphabetic()) {
+        Some(stem) if !stem.is_empty() => format!("{stem}*"),
+        _ => reading.to_string(),
+    };
+    format!("{}（{shown}）", candidate.display)
 }
 
 /// Derives the dictionary key suffix of the okuri-ari key convention of SKK-JISYO.L
@@ -500,7 +526,37 @@ pub struct SekkaContext {
     /// only while that hint is being typed (the romaji buffer then holds the
     /// romaji of that Ctrl-J, the hint key and what follows it).
     hint_return: Option<HintReturn>,
+    /// Deleting a dictionary entry with Ctrl-X (#9), `None` when nothing about
+    /// it is going on or shown.
+    purge: Option<Purge>,
 }
+
+/// Deleting a dictionary entry with Ctrl-X (#9)
+///
+/// Ctrl-X on the staged first candidate goes straight to `Confirming` it; in
+/// the candidate window it starts `Picking`, and a selection key then names
+/// the candidate to confirm. Enter deletes it (`confirm_purge`), Esc or Ctrl-G
+/// keeps it (`cancel_purge`). What happened is left as a `Notice` until the
+/// next key.
+#[derive(Clone, Debug, PartialEq)]
+enum Purge {
+    /// In the candidate window, waiting for the selection key of the
+    /// candidate to delete.
+    Picking,
+    /// Waiting for Enter (delete) or Esc / Ctrl-G (keep). `index` is the
+    /// candidate's position in the list on screen: the candidate window's
+    /// list while Selecting, the staged list otherwise.
+    Confirming {
+        /// The position of the candidate to delete.
+        index: usize,
+    },
+    /// One line about the last Ctrl-X, shown until the next key.
+    Notice(String),
+}
+
+/// The label that starts every line about deleting an entry (#9), followed by
+/// a half-width space as `REGISTRATION_LABEL` is.
+const PURGE_LABEL: &str = "削除 ";
 
 /// The label shown in the popup while registering a word (D-170). The
 /// trailing character is a half-width space, matching the plan's
@@ -621,6 +677,14 @@ impl Dictionary for NoLearningDictionary {
         Ok(())
     }
 
+    fn purge(&self, _reading: &str, _word: &str, _hide: bool) -> Result<(), DictError> {
+        Ok(())
+    }
+
+    fn hidden_words(&self, reading: &str) -> Result<Vec<String>, DictError> {
+        self.inner.hidden_words(reading)
+    }
+
     fn save(&self) -> Result<(), DictError> {
         Ok(())
     }
@@ -658,6 +722,7 @@ impl SekkaContext {
             sticky_key: None,
             selection_keys: DEFAULT_SELECTION_KEYS.chars().collect(),
             hint_return: None,
+            purge: None,
         }
     }
 
@@ -1121,6 +1186,8 @@ impl SekkaContext {
         // D-231 (Phase 16): a focus change, an input method switch or an explicit reset
         // closes the real-time guide window until the next trigger key.
         self.guide_deadline = None;
+        // #9: deleting an entry stops, deleting nothing.
+        self.purge = None;
     }
 
     /// Returns the current conversion state
@@ -1687,6 +1754,268 @@ impl SekkaContext {
             sticky_key: self.sticky_key,
             selection_keys: self.selection_keys.clone(),
             hint_return: self.hint_return.clone(),
+            purge: self.purge.clone(),
+        }
+    }
+
+    // === Deleting a dictionary entry (#9) ===
+
+    /// Starts deleting a dictionary entry (Ctrl-X, #9)
+    ///
+    /// In the candidate window it waits for the selection key of the
+    /// candidate to delete (`pick_purge_target`). On the staged first
+    /// candidate (no romaji typed, no hint after Ctrl-J) it asks about that
+    /// candidate at once. A candidate that no dictionary gave (hiragana,
+    /// katakana, the alphabet, a number) is not asked about: a notice says so.
+    /// Returns false, changing nothing, anywhere else; the key then keeps its
+    /// usual handling.
+    pub fn begin_purge(&mut self) -> bool {
+        if self.state == ConversionState::Selecting {
+            self.purge = Some(Purge::Picking);
+            return true;
+        }
+        if self.state != ConversionState::Input
+            || !self.romaji_buffer.is_empty()
+            || self.hint_return.is_some()
+        {
+            return false;
+        }
+        let Some(index) = self.last_commit.as_ref().map(|last| last.index) else {
+            return false;
+        };
+        self.ask_purge(index);
+        true
+    }
+
+    /// Whether Ctrl-X is waiting for a selection key or for Enter / Esc (#9)
+    ///
+    /// While true, every key goes to the deletion (`pick_purge_target`,
+    /// `confirm_purge`, `cancel_purge` and the page moves); a notice left
+    /// after it does not count.
+    pub fn is_purging(&self) -> bool {
+        matches!(
+            self.purge,
+            Some(Purge::Picking) | Some(Purge::Confirming { .. })
+        )
+    }
+
+    /// Whether Ctrl-X is waiting for the selection key of the candidate to
+    /// delete (#9)
+    pub fn is_picking_purge_target(&self) -> bool {
+        self.purge == Some(Purge::Picking)
+    }
+
+    /// Names the candidate to delete with a selection key (#9)
+    ///
+    /// While picking, `ch` picks the candidate at its position on the shown
+    /// page, as `select_by_label` does, and the deletion asks about it. A
+    /// position with no candidate changes nothing. Returns false when not
+    /// picking or `ch` is not a selection key.
+    pub fn pick_purge_target(&mut self, ch: char) -> bool {
+        if !self.is_picking_purge_target() {
+            return false;
+        }
+        let Some(position) = self.selection_keys.iter().position(|&k| k == ch) else {
+            return false;
+        };
+        let target = self.page_start() + position;
+        if target < self.candidates.len() {
+            self.ask_purge(target);
+        }
+        true
+    }
+
+    /// Stops deleting, deleting nothing (Esc / Ctrl-G, #9)
+    ///
+    /// The candidate window or the staged candidate stays as it was. Returns
+    /// false when not picking or asking.
+    pub fn cancel_purge(&mut self) -> bool {
+        if !self.is_purging() {
+            return false;
+        }
+        self.purge = None;
+        true
+    }
+
+    /// Clears the notice left by the last Ctrl-X (#9)
+    ///
+    /// Called for every key before it is handled, so the notice stays until
+    /// the next key. Picking and asking are left as they are.
+    pub fn clear_purge_notice(&mut self) {
+        if matches!(self.purge, Some(Purge::Notice(_))) {
+            self.purge = None;
+        }
+    }
+
+    /// The line about deleting an entry (#9), or `None`
+    ///
+    /// For the frontend to show above the input, as the registration prompt
+    /// is: the request for a selection key, the question about the candidate,
+    /// or what the last Ctrl-X did.
+    pub fn purge_prompt(&self) -> Option<String> {
+        match self.purge.as_ref()? {
+            Purge::Picking => Some(format!("{PURGE_LABEL}消す候補のキーを押す（Esc: やめる）")),
+            Purge::Confirming { index } => {
+                let candidate = self.shown_candidates().get(*index)?;
+                Some(format!(
+                    "{PURGE_LABEL}{}を辞書から消す？（Enter: 消す／Esc: やめる）",
+                    purge_target_text(candidate)
+                ))
+            }
+            Purge::Notice(text) => Some(text.clone()),
+        }
+    }
+
+    /// Deletes the candidate being asked about (Enter, #9)
+    ///
+    /// The word goes out of the first writable dictionary (`Dictionary::purge`),
+    /// and is hidden there too when a read-only dictionary (the master
+    /// dictionary) has it, so it does not come back from there. Every
+    /// candidate of that reading and word then leaves the lists on screen and
+    /// the conversion goes on: the staged candidate becomes the first one
+    /// left, and the candidate window stays on the same page. The notice says
+    /// what happened, a failure included. Returns false when not asking.
+    pub fn confirm_purge(&mut self) -> bool {
+        let Some(Purge::Confirming { index }) = self.purge else {
+            return false;
+        };
+        let Some(candidate) = self.shown_candidates().get(index).cloned() else {
+            self.purge = None;
+            return true;
+        };
+        let Some((reading, word)) = candidate.learn_pair.clone() else {
+            self.purge = None;
+            return true;
+        };
+        let hide = self.dictionaries.iter().any(|dict| {
+            dict.mode() != DictionaryMode::ReadWrite
+                && dict
+                    .lookup(&reading)
+                    .is_ok_and(|entries| entries.iter().any(|e| e.word == word))
+        });
+        let result = match self
+            .dictionaries
+            .iter()
+            .find(|d| d.mode() == DictionaryMode::ReadWrite)
+        {
+            Some(dict) => dict.purge(&reading, &word, hide),
+            None => Err(DictError::ReadOnlyViolation),
+        };
+        let target = purge_target_text(&candidate);
+        let notice = match result {
+            Ok(()) => {
+                self.drop_purged(&reading, &word, index);
+                format!("{PURGE_LABEL}{target}を辞書から消した")
+            }
+            Err(DictError::ReadOnlyViolation) => {
+                format!("{PURGE_LABEL}{target}を消せない（書き込めるユーザー辞書が無い）")
+            }
+            Err(_) => format!("{PURGE_LABEL}{target}を消せなかった（ユーザー辞書のエラー）"),
+        };
+        self.purge = Some(Purge::Notice(notice));
+        true
+    }
+
+    /// Asks about deleting the candidate at `index` of the list on screen, or
+    /// leaves a notice when no dictionary gave it (#9)
+    fn ask_purge(&mut self, index: usize) {
+        let Some(candidate) = self.shown_candidates().get(index) else {
+            return;
+        };
+        self.purge = Some(if candidate.learn_pair.is_some() {
+            Purge::Confirming { index }
+        } else {
+            Purge::Notice(format!(
+                "{PURGE_LABEL}{}は辞書の語ではないので消せない",
+                candidate.display
+            ))
+        });
+    }
+
+    /// The candidate list on screen: the candidate window's list while
+    /// Selecting, the staged list otherwise (#9)
+    fn shown_candidates(&self) -> &[Candidate] {
+        if self.state == ConversionState::Selecting {
+            &self.candidates
+        } else {
+            self.last_commit
+                .as_ref()
+                .map_or(&[], |last| last.candidates.as_slice())
+        }
+    }
+
+    /// Takes every candidate of `reading` and `word` out of the lists on
+    /// screen after it was deleted at `index` (#9)
+    ///
+    /// The staged list (and the list before a hint narrowed it) loses them;
+    /// when the staged candidate itself went, the first candidate left is
+    /// staged. In the candidate window the selection stays on the same page,
+    /// on the candidate that took the deleted one's place when that was the
+    /// selected one. When nothing is left at all, the romaji goes back to the
+    /// preedit as it was typed.
+    fn drop_purged(&mut self, reading: &str, word: &str, index: usize) {
+        let is_purged = |c: &Candidate| {
+            c.learn_pair
+                .as_ref()
+                .is_some_and(|(r, w)| r == reading && w == word)
+        };
+        if self.state == ConversionState::Selecting {
+            let selected = self.candidate_index.max(0) as usize;
+            let removed_before = self.candidates[..selected.min(self.candidates.len())]
+                .iter()
+                .filter(|c| is_purged(c))
+                .count();
+            self.candidates.retain(|c| !is_purged(c));
+            let mut next = if selected == index {
+                index - removed_before.min(index)
+            } else {
+                selected - removed_before
+            };
+            if next >= self.candidates.len() {
+                next = self.candidates.len().saturating_sub(1);
+            }
+            self.candidate_index = next as i32;
+        }
+        let mut emptied = false;
+        if let Some(last) = self.last_commit.as_mut() {
+            let staged_went = last.candidates.get(last.index).is_some_and(&is_purged);
+            let removed_before = last.candidates[..last.index.min(last.candidates.len())]
+                .iter()
+                .filter(|c| is_purged(c))
+                .count();
+            last.candidates.retain(|c| !is_purged(c));
+            if let Some(unnarrowed) = last.unnarrowed.as_mut() {
+                unnarrowed.retain(|c| !is_purged(c));
+            }
+            if last.candidates.is_empty() {
+                emptied = true;
+            } else {
+                last.index = if staged_went {
+                    0
+                } else {
+                    last.index - removed_before
+                };
+                last.text = last.candidates[last.index].display.clone();
+            }
+        }
+        if emptied {
+            if let Some(last) = self.last_commit.take() {
+                self.romaji_buffer = last.raw_romaji;
+            }
+            self.state = ConversionState::Input;
+            self.candidates.clear();
+            self.candidate_index = -1;
+            self.preedit = self.romaji_buffer.clone();
+            return;
+        }
+        if self.state == ConversionState::Selecting {
+            if self.candidates.is_empty() {
+                self.cancel();
+            } else {
+                self.update_preedit_from_candidate();
+            }
+        } else if let Some(last) = &self.last_commit {
+            self.preedit = last.text.clone();
         }
     }
 
@@ -2532,17 +2861,26 @@ impl SekkaContext {
         let mut candidates: Vec<Candidate> = Vec::new();
         let mut seen: HashMap<String, usize> = HashMap::new();
 
+        let hidden = self.hidden_words(exact_key);
         for dict in &self.dictionaries {
-            if let Ok(entries) = dict.lookup(exact_key) {
-                if !entries.is_empty() {
-                    for c in build_candidates(exact_key, &entries, 1.0, 0) {
-                        merge_candidate(&mut candidates, &mut seen, c);
-                    }
+            let entries = visible_entries(dict.as_ref(), exact_key, &hidden);
+            if !entries.is_empty() {
+                for c in build_candidates(exact_key, &entries, 1.0, 0) {
+                    merge_candidate(&mut candidates, &mut seen, c);
                 }
             }
         }
 
         candidates
+    }
+
+    /// The words every dictionary hid under `key` (#9), which candidate
+    /// building leaves out wherever they come from
+    fn hidden_words(&self, key: &str) -> Vec<String> {
+        self.dictionaries
+            .iter()
+            .flat_map(|dict| dict.hidden_words(key).unwrap_or_default())
+            .collect()
     }
 
     /// Performs dictionary lookup and fuzzy search with the stem romaji query and the stem
@@ -2748,12 +3086,12 @@ impl SekkaContext {
 
         // D-97: no cap on the count. Every key after the sort becomes a candidate.
         for (key, _dist) in &symspell_hits {
+            let hidden = self.hidden_words(key);
             for dict in &self.dictionaries {
-                if let Ok(entries) = dict.lookup(key) {
-                    if !entries.is_empty() {
-                        for c in build_candidates(key, &entries, SYMSPELL_TIER_SCORE, 1) {
-                            merge_candidate(&mut all_candidates, &mut seen, c);
-                        }
+                let entries = visible_entries(dict.as_ref(), key, &hidden);
+                if !entries.is_empty() {
+                    for c in build_candidates(key, &entries, SYMSPELL_TIER_SCORE, 1) {
+                        merge_candidate(&mut all_candidates, &mut seen, c);
                     }
                 }
             }
@@ -2783,13 +3121,13 @@ impl SekkaContext {
 
         // okuri_kana is necessarily empty here (we only reach this point when okuri_romaji is empty, D-74).
         for fm in &fuzzy_matches {
+            let hidden = self.hidden_words(&fm.key);
             for dict in &self.dictionaries {
-                if let Ok(entries) = dict.lookup(&fm.key) {
-                    if !entries.is_empty() {
-                        let candidates = build_candidates(&fm.key, &entries, fm.score, 2);
-                        for c in candidates {
-                            merge_candidate(&mut all_candidates, &mut seen, c);
-                        }
+                let entries = visible_entries(dict.as_ref(), &fm.key, &hidden);
+                if !entries.is_empty() {
+                    let candidates = build_candidates(&fm.key, &entries, fm.score, 2);
+                    for c in candidates {
+                        merge_candidate(&mut all_candidates, &mut seen, c);
                     }
                 }
             }
@@ -8418,5 +8756,138 @@ mod tests {
             .filter(|reading| reading.contains('>'))
             .collect();
         assert_eq!(marked, vec!["ちょう>"], "{:?}", all);
+    }
+
+    // === #9: deleting a dictionary entry ===
+
+    /// Converts `input` and stages its first candidate
+    fn stage(ctx: &mut SekkaContext, input: &str) {
+        for ch in input.chars() {
+            ctx.process_key(ch, false);
+        }
+        ctx.process_key('\0', true);
+    }
+
+    /// #9: a word only the user dictionary has (registered) is removed, not
+    /// hidden, and the staged candidate becomes the first one left.
+    #[test]
+    fn purging_a_registered_word_removes_it_without_hiding() {
+        let mut dict = MockDictionary::new();
+        dict.add_entry("かんじ", "漢字");
+        let (mut ctx, user_dict, _tmp) = context_with_user_dict(dict);
+        user_dict.record_selection("かんじ", "幹事").unwrap();
+
+        stage(&mut ctx, "Kanji");
+        assert_eq!(ctx.get_preedit(), "幹事");
+        assert!(ctx.begin_purge());
+        assert!(ctx.is_purging());
+        assert!(ctx.confirm_purge());
+        assert_eq!(ctx.get_preedit(), "漢字");
+        assert!(user_dict.lookup("かんじ").unwrap().is_empty());
+        assert!(user_dict.hidden_words("かんじ").unwrap().is_empty());
+        assert_eq!(
+            ctx.purge_prompt().as_deref(),
+            Some("削除 幹事（かんじ）を辞書から消した")
+        );
+        ctx.clear_purge_notice();
+        assert_eq!(ctx.purge_prompt(), None);
+    }
+
+    /// #9: a master word that was learned loses its learning and is hidden,
+    /// so it comes back neither first nor at its master position; recording
+    /// it again (registering it) brings it back.
+    #[test]
+    fn purging_a_learned_master_word_hides_it_until_it_is_registered_again() {
+        let mut dict = MockDictionary::new();
+        dict.add_entry("かんじ", "漢字");
+        dict.add_entry("かんじ", "感じ");
+        let (mut ctx, user_dict, _tmp) = context_with_user_dict(dict);
+        user_dict.record_selection("かんじ", "感じ").unwrap();
+
+        stage(&mut ctx, "Kanji");
+        assert_eq!(ctx.get_preedit(), "感じ");
+        assert!(ctx.begin_purge());
+        assert!(ctx.confirm_purge());
+        assert_eq!(ctx.get_preedit(), "漢字");
+        assert!(user_dict.lookup("かんじ").unwrap().is_empty());
+        assert_eq!(user_dict.hidden_words("かんじ").unwrap(), vec!["感じ"]);
+        ctx.reset();
+
+        stage(&mut ctx, "Kanji");
+        let shown: Vec<String> = ctx
+            .last_commit
+            .as_ref()
+            .unwrap()
+            .candidates
+            .iter()
+            .map(|c| c.display.clone())
+            .collect();
+        assert!(!shown.contains(&"感じ".to_string()), "{shown:?}");
+        ctx.reset();
+
+        // Registering it again (a recording of the word) brings it back first.
+        user_dict.record_selection("かんじ", "感じ").unwrap();
+        assert!(user_dict.hidden_words("かんじ").unwrap().is_empty());
+        stage(&mut ctx, "Kanji");
+        assert_eq!(ctx.get_preedit(), "感じ");
+    }
+
+    /// #9: an okuri-ari candidate is named with its stem and `*`, and
+    /// deleting it hides the stem under the okuri-ari key.
+    #[test]
+    fn purging_an_okuri_ari_candidate_hides_its_stem_under_the_okuri_ari_key() {
+        let mut dict = MockDictionary::new();
+        dict.add_entry("かんj", "感");
+        let (mut ctx, user_dict, _tmp) = context_with_user_dict(dict);
+
+        stage(&mut ctx, "kanJi");
+        assert_eq!(ctx.get_preedit(), "感じ");
+        assert!(ctx.begin_purge());
+        assert_eq!(
+            ctx.purge_prompt().as_deref(),
+            Some("削除 感じ（かん*）を辞書から消す？（Enter: 消す／Esc: やめる）")
+        );
+        assert!(ctx.confirm_purge());
+        assert_eq!(user_dict.hidden_words("かんj").unwrap(), vec!["感"]);
+        assert_ne!(ctx.get_preedit(), "感じ");
+    }
+
+    /// #9: without a writable dictionary nothing is deleted, the candidates
+    /// stay, and the notice says so (no silent failure).
+    #[test]
+    fn purging_without_a_user_dictionary_says_it_cannot() {
+        let mut dict = MockDictionary::new();
+        dict.add_entry("かんじ", "漢字");
+        let mut ctx = SekkaContext::new();
+        ctx.set_dictionaries(vec![Arc::new(dict)]);
+
+        stage(&mut ctx, "Kanji");
+        assert!(ctx.begin_purge());
+        assert!(ctx.confirm_purge());
+        assert_eq!(ctx.get_preedit(), "漢字");
+        assert_eq!(
+            ctx.purge_prompt().as_deref(),
+            Some("削除 漢字（かんじ）を消せない（書き込めるユーザー辞書が無い）")
+        );
+    }
+
+    /// #9: Ctrl-X is not taken while a hint is typed after Ctrl-J or with
+    /// romaji typed, and a reset drops a deletion in progress.
+    #[test]
+    fn purging_needs_a_staged_candidate_and_a_reset_drops_it() {
+        let mut dict = MockDictionary::new();
+        dict.add_entry("かんじ", "漢字");
+        let (mut ctx, _user_dict, _tmp) = context_with_user_dict(dict);
+
+        assert!(!ctx.begin_purge());
+        ctx.process_key('k', false);
+        assert!(!ctx.begin_purge());
+        ctx.reset();
+
+        stage(&mut ctx, "Kanji");
+        assert!(ctx.begin_purge());
+        ctx.reset();
+        assert!(!ctx.is_purging());
+        assert_eq!(ctx.purge_prompt(), None);
     }
 }

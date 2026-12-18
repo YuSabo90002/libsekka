@@ -150,7 +150,17 @@ pub struct UserDict {
     /// True for a handle opened with `migrate == false`: it must not write, so
     /// `record_selection` refuses with `DictError::ReadOnlyViolation` (WR-02).
     read_only: bool,
+    /// The words `purge` hid, in their own sled tree ([`HIDDEN_TREE`], #9):
+    /// keys are readings and values are JSON-serialized `Vec<String>`. Kept
+    /// apart from the entries so that a version without hiding, opening the
+    /// same database, reads the entries as before and simply shows the hidden
+    /// words again. `None` only for a read-only handle on a database that has
+    /// never hidden anything (opening the tree would create it, a write).
+    hidden: Option<sled::Tree>,
 }
+
+/// The name of the sled tree that holds the hidden words (#9)
+const HIDDEN_TREE: &str = "hidden";
 
 /// The longest total time `open_sled_waiting_for_lock` keeps retrying while
 /// another handle still holds the database's file lock.
@@ -319,6 +329,14 @@ impl UserDict {
             }
         }
 
+        // A read-only handle must not write, and opening a tree that does
+        // not exist yet creates it, so it opens the tree only when it exists.
+        let hidden = if migrate || db.tree_names().iter().any(|n| n == HIDDEN_TREE.as_bytes()) {
+            Some(db.open_tree(HIDDEN_TREE)?)
+        } else {
+            None
+        };
+
         Ok(Self {
             path,
             db,
@@ -326,6 +344,7 @@ impl UserDict {
             symspell_index: RwLock::new(symspell_index),
             last_seq: AtomicU64::new(last_seq),
             read_only: !migrate,
+            hidden,
         })
     }
 
@@ -349,6 +368,44 @@ impl UserDict {
                 Ok(_) => return next,
                 Err(actual) => current = actual,
             }
+        }
+    }
+
+    /// Changes the hidden words of `reading` in one compare-and-swap (#9)
+    ///
+    /// `apply` may run more than once (on every CAS conflict). The key is
+    /// deleted when no word is left. A value that cannot be read is replaced
+    /// by what `apply` makes of an empty list. Does nothing on a read-only
+    /// handle without the tree.
+    fn update_hidden<F>(&self, reading: &str, mut apply: F) -> Result<(), DictError>
+    where
+        F: FnMut(&mut Vec<String>),
+    {
+        let Some(tree) = &self.hidden else {
+            return Ok(());
+        };
+        let mut serialize_error: Option<DictError> = None;
+        tree.fetch_and_update(reading.as_bytes(), |old: Option<&[u8]>| {
+            serialize_error = None;
+            let mut words: Vec<String> = old
+                .and_then(|bytes| serde_json::from_slice(bytes).ok())
+                .unwrap_or_default();
+            apply(&mut words);
+            if words.is_empty() {
+                return None;
+            }
+            match serde_json::to_vec(&words) {
+                Ok(json) => Some(json),
+                Err(e) => {
+                    serialize_error = Some(DictError::SerializationError(e.to_string()));
+                    old.map(|b| b.to_vec())
+                }
+            }
+        })
+        .map_err(DictError::BackendError)?;
+        match serialize_error {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 
@@ -560,7 +617,73 @@ impl Dictionary for UserDict {
             if !found {
                 entries.push(DictEntry::new(word).with_last_selected(seq));
             }
-        })
+        })?;
+        // A word recorded again (registered again, #9) is no longer hidden.
+        self.update_hidden(reading, |words| words.retain(|w| w != word))
+    }
+
+    /// Removes `word` from `reading`, and hides it when `hide` is true (#9)
+    ///
+    /// The entry goes in one compare-and-swap of the reading's value, which is
+    /// deleted when no entry is left. A value that cannot be read is left
+    /// exactly as it is and the error is returned, as in
+    /// `update_entries_atomically`. The in-memory indexes keep the reading:
+    /// a lookup of it then finds nothing, and the next `open` rebuilds them
+    /// from what is stored.
+    fn purge(&self, reading: &str, word: &str, hide: bool) -> Result<(), DictError> {
+        if self.read_only {
+            return Err(DictError::ReadOnlyViolation);
+        }
+        let mut read_error: Option<DictError> = None;
+        self.db
+            .fetch_and_update(reading.as_bytes(), |old: Option<&[u8]>| {
+                // Reset on every CAS retry, as in `update_entries_atomically`.
+                read_error = None;
+                let bytes = old?;
+                let mut entries: Vec<DictEntry> = match serde_json::from_slice(bytes) {
+                    Ok(entries) => entries,
+                    Err(e) => {
+                        read_error = Some(DictError::SerializationError(e.to_string()));
+                        return Some(bytes.to_vec());
+                    }
+                };
+                entries.retain(|e| e.word != word);
+                if entries.is_empty() {
+                    return None;
+                }
+                match serde_json::to_vec(&entries) {
+                    Ok(json) => Some(json),
+                    Err(e) => {
+                        read_error = Some(DictError::SerializationError(e.to_string()));
+                        Some(bytes.to_vec())
+                    }
+                }
+            })
+            .map_err(DictError::BackendError)?;
+        if let Some(e) = read_error {
+            return Err(e);
+        }
+        if hide {
+            self.update_hidden(reading, |words| {
+                if !words.iter().any(|w| w == word) {
+                    words.push(word.to_string());
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Reads the words hidden under `reading` (#9)
+    ///
+    /// A value that cannot be read hides nothing.
+    fn hidden_words(&self, reading: &str) -> Result<Vec<String>, DictError> {
+        let Some(tree) = &self.hidden else {
+            return Ok(Vec::new());
+        };
+        match tree.get(reading.as_bytes())? {
+            Some(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_default()),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Delegates a save request through the trait to `UserDict::save()`
@@ -1751,5 +1874,94 @@ mod tests {
             "could not acquire lock on \"db\": Os { code: 5, kind: PermissionDenied, message: \"Access is denied.\" }",
         ));
         assert!(!is_lock_contention(&other_code));
+    }
+
+    // === #9: deleting and hiding entries ===
+
+    #[test]
+    fn purge_removes_the_word_and_deletes_a_reading_left_empty() {
+        let (dict, _tmp) = create_test_dict();
+        dict.record_selection("かんじ", "幹事").unwrap();
+        dict.record_selection("かんじ", "漢字").unwrap();
+
+        dict.purge("かんじ", "幹事", false).unwrap();
+        let words: Vec<String> = dict
+            .lookup("かんじ")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.word)
+            .collect();
+        assert_eq!(words, vec!["漢字"]);
+        assert!(dict.hidden_words("かんじ").unwrap().is_empty());
+
+        dict.purge("かんじ", "漢字", false).unwrap();
+        assert!(dict.lookup("かんじ").unwrap().is_empty());
+        assert!(
+            dict.prefix_search("かん").unwrap().is_empty(),
+            "a reading with no entry left is deleted, not kept as an empty list"
+        );
+    }
+
+    #[test]
+    fn purge_with_hide_remembers_the_word_until_it_is_recorded_again() {
+        let (dict, tmp) = create_test_dict();
+        dict.record_selection("かんじ", "漢字").unwrap();
+
+        dict.purge("かんじ", "漢字", true).unwrap();
+        dict.purge("かんじ", "感じ", true).unwrap();
+        dict.purge("かんじ", "漢字", true).unwrap();
+        assert!(dict.lookup("かんじ").unwrap().is_empty());
+        assert_eq!(dict.hidden_words("かんじ").unwrap(), vec!["漢字", "感じ"]);
+
+        // Kept across a reopen.
+        dict.save().unwrap();
+        drop(dict);
+        let dict = UserDict::open(tmp.path().join("test_user_dict")).unwrap();
+        assert_eq!(dict.hidden_words("かんじ").unwrap(), vec!["漢字", "感じ"]);
+
+        // Recording a word again (registering it) brings it back.
+        dict.record_selection("かんじ", "漢字").unwrap();
+        assert_eq!(dict.hidden_words("かんじ").unwrap(), vec!["感じ"]);
+        assert_eq!(dict.lookup("かんじ").unwrap()[0].word, "漢字");
+    }
+
+    #[test]
+    fn purge_of_a_missing_word_changes_nothing() {
+        let (dict, _tmp) = create_test_dict();
+        dict.record_selection("かんじ", "漢字").unwrap();
+        dict.purge("かんじ", "幹事", false).unwrap();
+        dict.purge("ないよみ", "無", false).unwrap();
+        assert_eq!(dict.lookup("かんじ").unwrap().len(), 1);
+        assert!(dict.lookup("ないよみ").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_read_only_handle_refuses_purge_and_creates_no_hidden_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ro_user_dict");
+        {
+            let dict = UserDict::open(&path).unwrap();
+            dict.record_selection("かんじ", "漢字").unwrap();
+            dict.save().unwrap();
+        }
+        // Remove the tree a writable open created, to stand for a database
+        // written before hiding existed.
+        {
+            let db = sled::open(&path).unwrap();
+            db.drop_tree(HIDDEN_TREE).unwrap();
+            db.flush().unwrap();
+        }
+        let dict = UserDict::open_with(&path, false).unwrap();
+        assert!(matches!(
+            dict.purge("かんじ", "漢字", true),
+            Err(DictError::ReadOnlyViolation)
+        ));
+        assert!(dict.hidden_words("かんじ").unwrap().is_empty());
+        assert!(!dict
+            .db
+            .tree_names()
+            .iter()
+            .any(|n| n == HIDDEN_TREE.as_bytes()));
+        assert_eq!(dict.lookup("かんじ").unwrap().len(), 1);
     }
 }

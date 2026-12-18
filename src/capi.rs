@@ -233,6 +233,11 @@ fn handle_selecting_key(
             ctx.begin_registration();
             return true;
         }
+        if ctrl_letter(keysym, b'x') {
+            // #9: the next selection key names the candidate to delete.
+            ctx.begin_purge();
+            return true;
+        }
         return false;
     }
 
@@ -300,7 +305,8 @@ fn is_selecting_table_key(selection_keys: &[char], keysym: u32, modifiers: u32) 
             || ctrl_letter(keysym, b'k')
             || ctrl_letter(keysym, b'l')
             || ctrl_letter(keysym, b'e')
-            || ctrl_letter(keysym, b'r');
+            || ctrl_letter(keysym, b'r')
+            || ctrl_letter(keysym, b'x');
     }
     matches!(keysym, 0xFF08 | 0xFF0D | 0xFF8D | 0xFF1B)
         || is_selection_keysym(selection_keys, keysym)
@@ -427,6 +433,13 @@ fn dispatch_input(
 
     if ctrl && !other && ctrl_letter(keysym, b'r') && ctx.has_staged_candidate() {
         ctx.begin_registration();
+        return 1;
+    }
+
+    // #9: Ctrl-X on the staged first candidate asks about deleting it
+    // (judged before the D-12 flush, like Ctrl-R above). With nothing staged
+    // the key keeps its usual handling below.
+    if ctrl && !other && ctrl_letter(keysym, b'x') && ctx.begin_purge() {
         return 1;
     }
 
@@ -743,6 +756,12 @@ fn registration_cursor_key(keysym: u32) -> Option<Option<RegistrationCursorMove>
 fn handle_registration_key(ctx: &mut SekkaContext, keysym: u32, modifiers: u32) {
     let ctrl = (modifiers & MOD_CTRL) != 0;
     let other = (modifiers & (MOD_ALT | MOD_SUPER)) != 0;
+
+    // #9: deleting a dictionary entry is not offered while registering; Ctrl-X
+    // is consumed and changes nothing, even in a step's candidate window.
+    if ctrl && !other && ctrl_letter(keysym, b'x') {
+        return;
+    }
 
     // 1. Enter / KP_Enter (D-172/D-176).
     if !ctrl && !other && (keysym == 0xFF0D || keysym == 0xFF8D) {
@@ -1366,6 +1385,14 @@ fn process_press(ctx: &mut SekkaContextFfi, keysym: u32, modifiers: u32) -> c_in
         ctx.ctx.stop_guide();
     }
 
+    // #9: the notice left by the last Ctrl-X stays until this key, and while
+    // Ctrl-X waits for a selection key or for Enter / Esc every key goes to it.
+    ctx.ctx.clear_purge_notice();
+    if ctx.ctx.is_purging() {
+        handle_purge_key(&mut ctx.ctx, keysym, modifiers);
+        return 1;
+    }
+
     // Phase 10: while registering, every key is consumed by the
     // registration mode itself (REG-02 - nothing is ever forwarded to the
     // application from here). `handle_registration_key` routes to the
@@ -1378,6 +1405,39 @@ fn process_press(ctx: &mut SekkaContextFfi, keysym: u32, modifiers: u32) -> c_in
     }
 
     route_key(&mut ctx.ctx, &mut ctx.forward_key, keysym, modifiers, true)
+}
+
+/// Handles a key while Ctrl-X waits for a selection key or for Enter / Esc (#9)
+///
+/// Every key is consumed. Esc and Ctrl-G stop the deletion. While asking,
+/// Enter, KP_Enter and Ctrl-M delete the candidate. While picking, a selection
+/// key names the candidate to delete, and Ctrl-J, Ctrl-N and Ctrl-P move the
+/// page as in the candidate window. Any other key (Alt or Super held
+/// included) changes nothing, so a stray key never commits or deletes.
+fn handle_purge_key(ctx: &mut SekkaContext, keysym: u32, modifiers: u32) {
+    let ctrl = (modifiers & MOD_CTRL) != 0;
+    if (modifiers & (MOD_ALT | MOD_SUPER)) != 0 {
+        return;
+    }
+    if (!ctrl && keysym == 0xFF1B) || (ctrl && ctrl_letter(keysym, b'g')) {
+        ctx.cancel_purge();
+        return;
+    }
+    if ctx.is_picking_purge_target() {
+        if ctrl {
+            if ctrl_letter(keysym, b'j') || ctrl_letter(keysym, b'n') {
+                ctx.next_page();
+            } else if ctrl_letter(keysym, b'p') {
+                ctx.prev_page();
+            }
+        } else if is_selection_keysym(ctx.selection_keys(), keysym) {
+            ctx.pick_purge_target(keysym as u8 as char);
+        }
+        return;
+    }
+    if (!ctrl && (keysym == 0xFF0D || keysym == 0xFF8D)) || (ctrl && ctrl_letter(keysym, b'm')) {
+        ctx.confirm_purge();
+    }
 }
 
 /// Types a sticky shift key as itself, before the key that resolved it (M010)
@@ -1402,6 +1462,17 @@ fn process_trigger(ctx: &mut SekkaContextFfi) -> c_int {
     // empty buffer, a lone held `/`, reselection and conversion inside word
     // registration.
     ctx.ctx.extend_guide();
+
+    // #9: as in `process_press`. While picking the candidate to delete the
+    // trigger moves to the next page, as it does in the candidate window;
+    // while asking it does nothing.
+    ctx.ctx.clear_purge_notice();
+    if ctx.ctx.is_purging() {
+        if ctx.ctx.is_picking_purge_target() {
+            ctx.ctx.next_page();
+        }
+        return 1;
+    }
 
     // Phase 10: while registering, the trigger is just an ordinary key
     // routed to the innermost step (Ctrl-J conversion inside the word
@@ -2214,6 +2285,33 @@ pub unsafe extern "C" fn sekka_context_get_guide(ctx: *mut SekkaContextFfi) -> *
         let ctx = unsafe { &*ctx };
         let guide = ctx.ctx.guide_text_at(Instant::now()).unwrap_or_default();
         match CString::new(guide) {
+            Ok(cstr) => cstr.into_raw(),
+            Err(_) => ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Returns the line about deleting a dictionary entry with Ctrl-X (#9)
+///
+/// The frontend shows it above the input (as `sekka_context_get_registration_prompt`
+/// is shown), each time it redraws: the request for the selection key of the
+/// candidate to delete, the question about the candidate (Enter deletes it,
+/// Esc keeps it), or what the last Ctrl-X did, which stays until the next key.
+/// An empty string when there is nothing to show. The caller frees the string
+/// with `sekka_free_string`. Returns NULL for a NULL pointer or on panic.
+///
+/// # Safety
+/// `ctx` must be NULL or an unfreed pointer returned by `sekka_context_new`.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_context_get_purge_prompt(ctx: *mut SekkaContextFfi) -> *mut c_char {
+    if ctx.is_null() {
+        return ptr::null_mut();
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = unsafe { &*ctx };
+        let prompt = ctx.ctx.purge_prompt().unwrap_or_default();
+        match CString::new(prompt) {
             Ok(cstr) => cstr.into_raw(),
             Err(_) => ptr::null_mut(),
         }
@@ -12644,6 +12742,269 @@ mod tests {
                 assert_eq!(outcomes[0], outcomes[1], "{}", tail);
                 assert!(outcomes[0].output.starts_with("漢字"), "{:?}", outcomes[0]);
             }
+        }
+    }
+
+    // === #9: deleting a dictionary entry with Ctrl-X ===
+
+    const CTRL_X: Ev = Ev::P(b'X' as u32, CTRL);
+
+    /// The line about deleting an entry, as a frontend reads it
+    unsafe fn purge_prompt_of(ctx: *mut SekkaContextFfi) -> String {
+        unsafe {
+            let p = sekka_context_get_purge_prompt(ctx);
+            assert!(!p.is_null());
+            let text = CStr::from_ptr(p).to_str().unwrap().to_string();
+            sekka_free_string(p);
+            text
+        }
+    }
+
+    /// A master dictionary with three words for かんじ and an empty user dictionary
+    unsafe fn purge_context() -> RealDictHandles {
+        unsafe {
+            let words = |list: &[&str]| list.iter().map(|w| DictEntry::new(*w)).collect();
+            context_with_real_dicts(&[("かんじ", words(&["漢字", "感じ", "幹事"]))])
+        }
+    }
+
+    /// The words the user dictionary hides under `reading`
+    unsafe fn hidden_in_user_dict(handles: &RealDictHandles, reading: &str) -> Vec<String> {
+        unsafe { (&*handles.user_dict).dict.hidden_words(reading).unwrap() }
+    }
+
+    /// #9: Ctrl-X on the staged first candidate asks about it, Enter deletes it
+    /// (a master word is hidden), the next candidate is staged, nothing is
+    /// committed or forwarded, and the notice stays until the next key.
+    #[test]
+    fn ctrl_x_on_the_staged_candidate_asks_and_enter_hides_the_master_word() {
+        unsafe {
+            let handles = purge_context();
+            let ctx = handles.ctx;
+            let mut events = word_events("Kanji");
+            events.push(Ev::T);
+            run_events(ctx, &events);
+            assert_eq!(preedit_string(ctx), "漢字");
+
+            let asked = run_events(ctx, &[CTRL_X]);
+            assert_eq!(asked.consumed, vec![1]);
+            assert_eq!(asked.forwarded, vec![0]);
+            assert_eq!(asked.preedit, "漢字");
+            assert_eq!(
+                purge_prompt_of(ctx),
+                "削除 漢字（かんじ）を辞書から消す？（Enter: 消す／Esc: やめる）"
+            );
+
+            let deleted = run_events(ctx, &[Ev::P(RETURN, 0)]);
+            assert_eq!(deleted.consumed, vec![1]);
+            assert_eq!(deleted.forwarded, vec![0]);
+            assert_eq!(deleted.output, "");
+            assert_eq!(deleted.preedit, "感じ");
+            assert_eq!(purge_prompt_of(ctx), "削除 漢字（かんじ）を辞書から消した");
+            assert_eq!(hidden_in_user_dict(&handles, "かんじ"), vec!["漢字"]);
+
+            // The next key clears the notice and commits the staged candidate as usual.
+            let next = run_events(ctx, &[Ev::P(b' ' as u32, 0)]);
+            assert_eq!(next.output, "感じ ");
+            assert_eq!(purge_prompt_of(ctx), "");
+
+            // From now on the word is not a candidate of かんじ.
+            let mut events = word_events("Kanji");
+            events.push(Ev::T);
+            events.push(Ev::T);
+            run_events(ctx, &events);
+            let window = window_candidates(ctx);
+            assert!(!window.contains(&"漢字".to_string()), "{window:?}");
+            assert_eq!(window[0], "感じ", "{window:?}");
+            free_handles(handles);
+        }
+    }
+
+    /// #9: in the candidate window Ctrl-X waits for a selection key, Esc keeps
+    /// the candidate, and a selection key then Enter deletes the candidate at
+    /// that position; the window stays open on the same page.
+    #[test]
+    fn ctrl_x_then_a_selection_key_deletes_that_candidate_of_the_window() {
+        unsafe {
+            let handles = purge_context();
+            let ctx = handles.ctx;
+            let mut events = word_events("Kanji");
+            events.push(Ev::T);
+            events.push(Ev::T);
+            run_events(ctx, &events);
+            assert_eq!(&window_candidates(ctx)[..3], ["漢字", "感じ", "幹事"]);
+
+            run_events(ctx, &[CTRL_X]);
+            assert_eq!(
+                purge_prompt_of(ctx),
+                "削除 消す候補のキーを押す（Esc: やめる）"
+            );
+            // A key that is not a selection key changes nothing.
+            let ignored = run_events(ctx, &[Ev::P(b'q' as u32, 0)]);
+            assert_eq!(ignored.consumed, vec![1]);
+            assert_eq!(ignored.output, "");
+            assert_eq!(
+                purge_prompt_of(ctx),
+                "削除 消す候補のキーを押す（Esc: やめる）"
+            );
+
+            // `d` is the third label: 幹事.
+            run_events(ctx, &[Ev::P(b'd' as u32, 0)]);
+            assert_eq!(
+                purge_prompt_of(ctx),
+                "削除 幹事（かんじ）を辞書から消す？（Enter: 消す／Esc: やめる）"
+            );
+            let kept = run_events(ctx, &[Ev::P(ESCAPE, 0)]);
+            assert_eq!(kept.output, "");
+            assert_eq!(purge_prompt_of(ctx), "");
+            assert_eq!((&*ctx).ctx.state(), ConversionState::Selecting);
+            assert_eq!(&window_candidates(ctx)[..3], ["漢字", "感じ", "幹事"]);
+            assert!(hidden_in_user_dict(&handles, "かんじ").is_empty());
+
+            run_events(ctx, &[CTRL_X, Ev::P(b'd' as u32, 0), Ev::P(RETURN, 0)]);
+            assert_eq!(purge_prompt_of(ctx), "削除 幹事（かんじ）を辞書から消した");
+            assert_eq!((&*ctx).ctx.state(), ConversionState::Selecting);
+            let window = window_candidates(ctx);
+            assert_eq!(&window[..2], ["漢字", "感じ"]);
+            assert!(!window.contains(&"幹事".to_string()), "{window:?}");
+            assert_eq!(sekka_context_get_candidate_index(ctx), 0);
+            assert_eq!(hidden_in_user_dict(&handles, "かんじ"), vec!["幹事"]);
+
+            // The window works on as before: `s` commits 感じ.
+            let picked = run_events(ctx, &[Ev::P(b's' as u32, 0)]);
+            assert_eq!(picked.output, "感じ");
+            free_handles(handles);
+        }
+    }
+
+    /// #9: a generated candidate (hiragana here) is not asked about; a notice
+    /// says it is not a dictionary word, and the next key works as usual.
+    #[test]
+    fn ctrl_x_on_a_generated_candidate_only_leaves_a_notice() {
+        unsafe {
+            let handles = purge_context();
+            let ctx = handles.ctx;
+            let mut events = word_events("Kanji");
+            events.push(Ev::T);
+            events.push(Ev::P(b'U' as u32, CTRL));
+            run_events(ctx, &events);
+            assert_eq!(preedit_string(ctx), "かんじ");
+
+            let refused = run_events(ctx, &[CTRL_X]);
+            assert_eq!(refused.consumed, vec![1]);
+            assert_eq!(
+                purge_prompt_of(ctx),
+                "削除 かんじは辞書の語ではないので消せない"
+            );
+            assert!(!(&*ctx).ctx.is_purging());
+            let next = run_events(ctx, &[Ev::P(RETURN, 0)]);
+            assert_eq!(next.output, "かんじ");
+            assert_eq!(purge_prompt_of(ctx), "");
+            free_handles(handles);
+        }
+    }
+
+    /// #9: with nothing staged Ctrl-X keeps its usual handling: with nothing
+    /// typed it is not consumed, and with romaji typed the romaji is committed
+    /// as it is and the key forwarded (D-03).
+    #[test]
+    fn ctrl_x_with_nothing_staged_keeps_its_usual_handling() {
+        unsafe {
+            let handles = purge_context();
+            let ctx = handles.ctx;
+            let empty = run_events(ctx, &[CTRL_X]);
+            assert_eq!(empty.consumed, vec![0]);
+            let mut events = word_events("ka");
+            events.push(CTRL_X);
+            let typed = run_events(ctx, &events);
+            assert_eq!(typed.output, "ka");
+            assert_eq!(typed.forwarded.last(), Some(&1));
+            assert_eq!(purge_prompt_of(ctx), "");
+            free_handles(handles);
+        }
+    }
+
+    /// #9: while picking, Ctrl-N and the trigger move the page and a selection
+    /// key then names a candidate of that page; while asking, the trigger and
+    /// other keys change nothing.
+    #[test]
+    fn picking_moves_pages_and_asking_ignores_other_keys() {
+        unsafe {
+            let words: Vec<DictEntry> = ["一", "二", "三", "四", "五", "六", "七", "八", "九"]
+                .iter()
+                .map(|w| DictEntry::new(*w))
+                .collect();
+            let handles = context_with_real_dicts(&[("かず", words)]);
+            let ctx = handles.ctx;
+            let mut events = word_events("Kazu");
+            events.push(Ev::T);
+            events.push(Ev::T);
+            run_events(ctx, &events);
+
+            run_events(
+                ctx,
+                &[CTRL_X, Ev::P(b'N' as u32, CTRL), Ev::P(b'a' as u32, 0)],
+            );
+            assert_eq!(
+                purge_prompt_of(ctx),
+                "削除 八（かず）を辞書から消す？（Enter: 消す／Esc: やめる）"
+            );
+            let ignored = run_events(
+                ctx,
+                &[Ev::T, Ev::P(b'a' as u32, 0), Ev::P(b'J' as u32, CTRL)],
+            );
+            assert_eq!(ignored.consumed, vec![1, 1, 1]);
+            assert_eq!(ignored.output, "");
+            assert_eq!(
+                purge_prompt_of(ctx),
+                "削除 八（かず）を辞書から消す？（Enter: 消す／Esc: やめる）"
+            );
+            run_events(ctx, &[Ev::P(b'G' as u32, CTRL)]);
+            assert_eq!(purge_prompt_of(ctx), "");
+            assert_eq!((&*ctx).ctx.state(), ConversionState::Selecting);
+            free_handles(handles);
+        }
+    }
+
+    /// #9: while registering a word Ctrl-X is consumed and changes nothing,
+    /// in a step's candidate window too.
+    #[test]
+    fn ctrl_x_does_nothing_while_registering() {
+        unsafe {
+            let handles = purge_context();
+            let ctx = handles.ctx;
+            let mut events = word_events("Kanji");
+            events.push(Ev::T);
+            events.push(Ev::P(b'R' as u32, CTRL));
+            events.extend(word_events("Kanji"));
+            events.push(Ev::T);
+            events.push(Ev::T);
+            run_events(ctx, &events);
+            assert_eq!(sekka_context_is_registering(ctx), 1);
+            let pressed = run_events(ctx, &[CTRL_X, Ev::P(b'a' as u32, 0)]);
+            assert_eq!(pressed.consumed, vec![1, 1]);
+            assert_eq!(purge_prompt_of(ctx), "");
+            assert!(!(&*ctx).ctx.is_purging());
+            assert!(hidden_in_user_dict(&handles, "かんじ").is_empty());
+            free_handles(handles);
+        }
+    }
+
+    /// #9: asking the TSF test stage about Enter while a deletion is asked
+    /// about deletes nothing (the query runs on a fork that never writes).
+    #[test]
+    fn querying_enter_while_asking_deletes_nothing() {
+        unsafe {
+            let handles = purge_context();
+            let ctx = handles.ctx;
+            let mut events = word_events("Kanji");
+            events.push(Ev::T);
+            events.push(CTRL_X);
+            run_events(ctx, &events);
+            assert_eq!(sekka_context_query_key(ctx, RETURN, 0, 0), SEKKA_KEY_EAT);
+            assert!(hidden_in_user_dict(&handles, "かんじ").is_empty());
+            assert!((&*ctx).ctx.is_purging());
+            free_handles(handles);
         }
     }
 }

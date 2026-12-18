@@ -181,6 +181,31 @@ pub trait Dictionary {
         Err(DictError::ReadOnlyViolation)
     }
 
+    /// Removes `word` from `reading` (#9: deleting a dictionary entry)
+    ///
+    /// The word's entry (registered or learned) is removed. When `hide` is
+    /// true the word also stays out of the candidates of `reading` from then
+    /// on, wherever it comes from: the caller passes true when a read-only
+    /// dictionary has the word, since such an entry itself cannot be removed.
+    /// Recording the word again (`record_selection`, for example by
+    /// registering it) brings it back.
+    ///
+    /// The default implementation returns `DictError::ReadOnlyViolation`, as
+    /// `record_selection` does. Only writable dictionaries (`UserDict`)
+    /// override it.
+    fn purge(&self, _reading: &str, _word: &str, _hide: bool) -> Result<(), DictError> {
+        Err(DictError::ReadOnlyViolation)
+    }
+
+    /// The words `purge` hid under `reading` (#9)
+    ///
+    /// Candidate building leaves these words out of the candidates of
+    /// `reading`, whichever dictionary they come from. The default
+    /// implementation returns nothing; only `UserDict` keeps hidden words.
+    fn hidden_words(&self, _reading: &str) -> Result<Vec<String>, DictError> {
+        Ok(Vec::new())
+    }
+
     /// Flushes the dictionary's pending changes to disk (D-102)
     ///
     /// The default implementation does nothing for read-only dictionaries (it
