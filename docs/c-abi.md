@@ -41,6 +41,14 @@ pkg-config の `sekka`（`sekka.pc`）を置くので、`pkg-config --cflags --l
   修飾に写す純粋な関数（OS の API は呼ばない）。`ch` は修飾そのままの `ToUnicodeEx` の文字、
   `ch_plain` は Ctrl と Alt を離した文字（無ければ 0）。写せたら2つの出力に書いて 1。写せない
   キー・出力が NULL・パニックは 0 で、何も書かない。
+- `int sekka_keysym_from_ibus_key(uint32_t keyval, uint32_t keycode, uint32_t state, uint32_t *out_keysym, uint32_t *out_modifiers, int *out_is_release);`
+  — IBus のキーの打鍵（keyval・keycode・state）を `sekka_context_handle_key` と
+  `sekka_context_query_key` の keysym・修飾・離しに写す純粋な関数。fcitx5-sekka が同じ打鍵で
+  libsekka に渡すキーと同じになる。修飾は Shift `0x1`・Ctrl `0x4`・Alt `0x8`・Super `0x40`
+  （MOD4 `1 << 6` か SUPER `1 << 26`）の4つだけを残し、CapsLock・NumLock などほかのビットは落とす。
+  Ctrl か Super があれば英小文字は大文字に、ISO_Left_Tab は Tab に、それ以外の keyval はそのまま。
+  `state` に `1 << 30`（離し）があれば `out_is_release` は 1、無ければ 0。`keycode` は今は結果に
+  効かない。3つの出力に書いたら 1。出力が NULL・`keyval` が 0・パニックは 0 で、何も書かない。
 - `int sekka_key_from_string(const char *text, uint32_t *out_keysym, uint32_t *out_modifiers);`
   — fcitx5 の書き方のキーの文字列（`Control+j`・`semicolon`・`Shift+space`）を keysym と修飾に
   読む。修飾 `Control`・`Alt`・`Shift`・`Super` を `+` でつないだ後にキー名を1つ書く。キー名は

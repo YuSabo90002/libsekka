@@ -25,7 +25,8 @@ use crate::dictionary::immutable_dict::ImmutableFileDict;
 use crate::dictionary::user_dict::UserDict;
 use crate::dictionary::{DictError, Dictionary};
 use crate::key_map::{
-    is_lone_modifier_key, key_from_string, keysym_from_windows_key, normalize_key,
+    is_lone_modifier_key, key_from_string, keysym_from_ibus_key, keysym_from_windows_key,
+    normalize_key,
 };
 use crate::key_options::{
     is_valid_hint_keysym, is_valid_selection_keys, is_valid_selection_keys_with_symbols, KeyState,
@@ -2826,6 +2827,62 @@ pub unsafe extern "C" fn sekka_keysym_from_windows_key(
                 unsafe {
                     *out_keysym = keysym;
                     *out_modifiers = mods;
+                }
+                1
+            }
+            None => 0,
+        },
+    ))
+    .unwrap_or(0)
+}
+
+/// Reads an IBus key event as the keysym, modifiers and release flag of
+/// `sekka_context_handle_key` and `sekka_context_query_key`
+///
+/// A pure function. The result is the key fcitx5-sekka passes to libsekka for
+/// the same event, so an IBus frontend needs no key rules of its own.
+///
+/// # Arguments
+/// * `keyval` - the keysym IBus passes (Shift and Caps Lock already applied)
+/// * `keycode` - the hardware keycode; not used by the mapping
+/// * `state` - the IBus modifier state, including `IBUS_RELEASE_MASK`
+///   (`1 << 30`)
+/// * `out_keysym`, `out_modifiers`, `out_is_release` - where the result is
+///   written
+///
+/// The modifiers are written with only Shift `0x1`, Ctrl `0x4`, Alt `0x8` and
+/// Super `0x40` (from MOD4 `1 << 6` or SUPER `1 << 26`); Caps Lock, Num Lock,
+/// the buttons, HANDLED, FORWARD, RELEASE and the other bits are dropped. With
+/// Ctrl or Super a lowercase letter becomes uppercase; ISO_Left_Tab becomes
+/// Tab; any other keyval is written as it is. `out_is_release` is 1 when
+/// `state` has `1 << 30`, otherwise 0.
+///
+/// # Returns
+/// 1 after writing the three outputs. 0 for a NULL output, keyval 0 or on
+/// panic; nothing is written then.
+///
+/// # Safety
+/// `out_keysym` and `out_modifiers` must each be NULL or point to a writable
+/// `u32`, and `out_is_release` NULL or point to a writable `int`.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_keysym_from_ibus_key(
+    keyval: u32,
+    keycode: u32,
+    state: u32,
+    out_keysym: *mut u32,
+    out_modifiers: *mut u32,
+    out_is_release: *mut c_int,
+) -> c_int {
+    if out_keysym.is_null() || out_modifiers.is_null() || out_is_release.is_null() {
+        return 0;
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(
+        || match keysym_from_ibus_key(keyval, keycode, state) {
+            Some((keysym, mods, is_release)) => {
+                unsafe {
+                    *out_keysym = keysym;
+                    *out_modifiers = mods;
+                    *out_is_release = c_int::from(is_release);
                 }
                 1
             }
@@ -11373,6 +11430,220 @@ mod tests {
             assert_eq!(preedit_string(ctx), "漢字");
             sekka_context_free(ctx);
             free_handles(handles);
+        }
+    }
+
+    // --- sekka_keysym_from_ibus_key ---
+
+    const IBUS_LOCK: u32 = 1 << 1;
+    const IBUS_MOD2: u32 = 1 << 4;
+    const IBUS_MOD4: u32 = 1 << 6;
+    const IBUS_HANDLED: u32 = 1 << 24;
+    const IBUS_FORWARD: u32 = 1 << 25;
+    const IBUS_SUPER: u32 = 1 << 26;
+    const IBUS_RELEASE: u32 = 1 << 30;
+
+    /// Calls the C ABI and returns the result, or None for 0
+    fn kabi_ibus(keyval: u32, keycode: u32, state: u32) -> Option<(u32, u32, bool)> {
+        let mut keysym = 0xDEAD_u32;
+        let mut mods = 0xBEEF_u32;
+        let mut release: c_int = 7;
+        let ok = unsafe {
+            sekka_keysym_from_ibus_key(keyval, keycode, state, &mut keysym, &mut mods, &mut release)
+        };
+        if ok == 1 {
+            assert!(release == 0 || release == 1);
+            Some((keysym, mods, release == 1))
+        } else {
+            assert_eq!(ok, 0);
+            assert_eq!(
+                (keysym, mods, release),
+                (0xDEAD, 0xBEEF, 7),
+                "nothing is written on 0"
+            );
+            None
+        }
+    }
+
+    /// (keyval, state) rows of the IBus key table
+    const IBUS_ROWS: &[(u32, u32)] = &[
+        (0x6A, KABI_CTRL),
+        (0x4A, KABI_CTRL | KABI_SHIFT),
+        (0x4A, KABI_CTRL | IBUS_LOCK),
+        (0x4B, KABI_SHIFT),
+        (0x6B, KABI_SHIFT),
+        (0x61, IBUS_MOD4),
+        (0x61, IBUS_SUPER),
+        (0x6A, KABI_CTRL | IBUS_MOD2),
+        (0x64, 0x8),
+        (0x44, 0x8 | KABI_SHIFT),
+        (0x6A, KABI_CTRL | IBUS_RELEASE),
+        (0xFE20, KABI_SHIFT),
+        (0xFF0D, 0),
+        (0xFF08, 0),
+        (0x61, IBUS_HANDLED | IBUS_FORWARD | (1 << 8) | (1 << 12)),
+    ];
+
+    #[test]
+    fn ibus_key_map_matches_the_pure_function() {
+        for &(keyval, state) in IBUS_ROWS {
+            let expected = keysym_from_ibus_key(keyval, 0, state);
+            assert!(expected.is_some());
+            assert_eq!(
+                kabi_ibus(keyval, 0, state),
+                expected,
+                "keyval {keyval:#X}, state {state:#X}"
+            );
+        }
+        // A few rows spelled out across the boundary.
+        assert_eq!(
+            kabi_ibus(0x6A, 0, KABI_CTRL),
+            Some((0x4A, KABI_CTRL, false))
+        );
+        assert_eq!(
+            kabi_ibus(0x4A, 0, KABI_CTRL | KABI_SHIFT),
+            Some((0x4A, KABI_CTRL | KABI_SHIFT, false))
+        );
+        assert_eq!(kabi_ibus(0x61, 0, IBUS_SUPER), Some((0x41, 0x40, false)));
+        assert_eq!(
+            kabi_ibus(0x6A, 0, KABI_CTRL | IBUS_RELEASE),
+            Some((0x4A, KABI_CTRL, true))
+        );
+        assert_eq!(
+            kabi_ibus(0xFE20, 0, KABI_SHIFT),
+            Some((0xFF09, KABI_SHIFT, false))
+        );
+    }
+
+    #[test]
+    fn ibus_key_map_null_outputs_and_keyval_zero() {
+        assert_eq!(kabi_ibus(0, 0, 0), None);
+        assert_eq!(kabi_ibus(0, 44, KABI_CTRL | IBUS_RELEASE), None);
+        unsafe {
+            let mut sym = 0_u32;
+            let mut mods = 0_u32;
+            let mut release: c_int = 0;
+            assert_eq!(
+                sekka_keysym_from_ibus_key(
+                    0x6A,
+                    0,
+                    KABI_CTRL | IBUS_RELEASE,
+                    ptr::null_mut(),
+                    &mut mods,
+                    &mut release
+                ),
+                0
+            );
+            assert_eq!(
+                sekka_keysym_from_ibus_key(
+                    0x6A,
+                    0,
+                    KABI_CTRL | IBUS_RELEASE,
+                    &mut sym,
+                    ptr::null_mut(),
+                    &mut release
+                ),
+                0
+            );
+            assert_eq!(
+                sekka_keysym_from_ibus_key(
+                    0x6A,
+                    0,
+                    KABI_CTRL | IBUS_RELEASE,
+                    &mut sym,
+                    &mut mods,
+                    ptr::null_mut()
+                ),
+                0
+            );
+            assert_eq!((sym, mods, release), (0, 0, 0));
+        }
+    }
+
+    /// Types `Kanji` as IBus sends it, then `last` (keyval, state), each pressed
+    /// and released through the mapping; returns the preedit state, the
+    /// preedit and the committed text
+    unsafe fn ibus_kanji_then(last: (u32, u32)) -> (c_int, String, Vec<String>) {
+        unsafe {
+            let handles = context_with_real_dicts(&kabi_dict_entries());
+            let ctx = kabi_context(&handles);
+            let events = [
+                (0x4B, KABI_SHIFT),
+                (0x61, 0),
+                (0x6E, 0),
+                (0x6A, 0),
+                (0x69, 0),
+                last,
+            ];
+            for (keyval, state) in events {
+                let (keysym, mods, release) = kabi_ibus(keyval, 30, state).expect("mapped");
+                assert!(!release);
+                assert_eq!(sekka_context_handle_key(ctx, keysym, mods, 0), 1);
+                let (keysym, mods, release) =
+                    kabi_ibus(keyval, 30, state | IBUS_RELEASE).expect("mapped");
+                assert!(release);
+                sekka_context_handle_key(ctx, keysym, mods, 1);
+            }
+            let seen = (
+                sekka_context_get_preedit_state(ctx),
+                preedit_string(ctx),
+                std::iter::from_fn(|| take_output(ctx)).collect(),
+            );
+            sekka_context_free(ctx);
+            free_handles(handles);
+            seen
+        }
+    }
+
+    #[test]
+    fn ibus_key_map_feeds_the_key_entry_point() {
+        // E3, E4: `Kanji` then Ctrl-J as IBus sends it with j+Ctrl or with
+        // J+Ctrl under Caps Lock, pressed and released, converts once.
+        for ctrl_j in [(0x6A, KABI_CTRL), (0x4A, KABI_CTRL | IBUS_LOCK)] {
+            assert_eq!(
+                unsafe { ibus_kanji_then(ctrl_j) },
+                (SEKKA_PREEDIT_CONVERTED, "漢字".to_string(), Vec::new()),
+                "Ctrl-J {ctrl_j:?}"
+            );
+        }
+        // E3: J+Ctrl+Shift is the key fcitx5-sekka passes for Ctrl+Shift+J,
+        // (J, Shift|Ctrl), which is not the default trigger key there either
+        // (see trigger_keys_default_is_ctrl_j_in_either_case): it commits the
+        // romaji, as the same key fed directly does.
+        assert_eq!(
+            kabi_ibus(0x4A, 0, KABI_CTRL | KABI_SHIFT),
+            Some((0x4A, KABI_CTRL | KABI_SHIFT, false))
+        );
+        let via_ibus = unsafe { ibus_kanji_then((0x4A, KABI_CTRL | KABI_SHIFT)) };
+        unsafe {
+            let handles = context_with_real_dicts(&kabi_dict_entries());
+            let ctx = kabi_context(&handles);
+            let (_, fcitx5_preedit) =
+                kabi_kanji_then(ctx, kabi_press(0x4A, KABI_CTRL | KABI_SHIFT));
+            assert_eq!(via_ibus.1, fcitx5_preedit);
+            sekka_context_free(ctx);
+            free_handles(handles);
+        }
+        assert_eq!(
+            via_ibus,
+            (
+                SEKKA_PREEDIT_EMPTY,
+                String::new(),
+                vec!["Kanji".to_string()]
+            )
+        );
+        // Without a dictionary the mapped Ctrl-J still converts.
+        unsafe {
+            let ctx = sekka_context_new();
+            for (keyval, state) in [(0x4B, KABI_SHIFT), (0x61, 0), (0x4A, KABI_CTRL | IBUS_LOCK)] {
+                let (keysym, mods, _) = kabi_ibus(keyval, 0, state).expect("mapped");
+                assert_eq!(sekka_context_handle_key(ctx, keysym, mods, 0), 1);
+            }
+            assert_eq!(
+                sekka_context_get_preedit_state(ctx),
+                SEKKA_PREEDIT_CONVERTED
+            );
+            sekka_context_free(ctx);
         }
     }
 

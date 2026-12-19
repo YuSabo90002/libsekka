@@ -13,6 +13,9 @@
 //!   code, characters and modifier state) as the X11 keysym and modifier bits
 //!   that the rest of libsekka understands. It never calls an OS API: the
 //!   caller collects the characters with `ToUnicodeEx` and passes them in.
+//! - `keysym_from_ibus_key` reads an IBus key event (keyval, keycode, state)
+//!   as the same keysym, modifier bits and release flag that fcitx5-sekka
+//!   passes to libsekka for the same key.
 //!
 //! The modifier bits are fcitx5's: Shift `0x1`, Ctrl `0x4`, Alt `0x8`, Super
 //! `0x40`.
@@ -113,6 +116,62 @@ pub fn normalize_key(keysym: u32, modifiers: u32) -> (u32, u32) {
         states &= !MOD_SHIFT;
     }
     (sym, states)
+}
+
+// ---------------------------------------------------------------------------
+// IBus key events
+// ---------------------------------------------------------------------------
+
+/// IBUS_MOD4_MASK: the Super key on X11 clients
+const IBUS_MOD4_MASK: u32 = 1 << 6;
+/// IBUS_SUPER_MASK: the Super key as GTK4 clients send it (without MOD4)
+const IBUS_SUPER_MASK: u32 = 1 << 26;
+/// IBUS_RELEASE_MASK: the key is released
+const IBUS_RELEASE_MASK: u32 = 1 << 30;
+
+/// Reads an IBus key event as the keysym, modifiers and release flag of
+/// `sekka_context_handle_key` and `sekka_context_query_key`
+///
+/// IBus passes the keyval with Shift and Caps Lock already applied by xkb
+/// (Ctrl does not change it) and a raw modifier state. The result is the key
+/// fcitx5-sekka reads from fcitx5 for the same event: fcitx5's IBus frontend
+/// builds `Key(keyval, state)`, and fcitx5-sekka takes Shift from the raw key
+/// and Ctrl, Alt and Super from the normalized key.
+///
+/// # Arguments
+/// * `keyval` - the keysym IBus passes
+/// * `keycode` - the hardware keycode; not used by the mapping
+/// * `state` - the IBus modifier state, including `IBUS_RELEASE_MASK`
+///
+/// # Rules
+/// - The modifiers keep only Shift `0x1` (bit 0), Ctrl `0x4` (bit 2), Alt
+///   `0x8` (bit 3) and Super `0x40` (bit 6, MOD4, or bit 26, SUPER). Caps
+///   Lock, Num Lock, the mouse buttons, HANDLED, FORWARD, RELEASE and every
+///   other bit are dropped.
+/// - With Ctrl or Super, a lowercase letter becomes uppercase, so Ctrl+j,
+///   Ctrl+Shift+J and Ctrl+J under Caps Lock are all (`J`, ...).
+/// - ISO_Left_Tab becomes Tab.
+/// - Anything else (Alt alone, Shift alone, no modifier) keeps the keyval.
+/// - The release flag is set when `state` has `IBUS_RELEASE_MASK`.
+///
+/// Returns `None` for keyval 0 (no key).
+pub fn keysym_from_ibus_key(keyval: u32, keycode: u32, state: u32) -> Option<(u32, u32, bool)> {
+    let _ = keycode;
+    if keyval == 0 {
+        return None;
+    }
+    let mut modifiers = state & (MOD_SHIFT | MOD_CTRL | MOD_ALT);
+    if state & (IBUS_MOD4_MASK | IBUS_SUPER_MASK) != 0 {
+        modifiers |= MOD_SUPER;
+    }
+    let keysym = if keyval == ISO_LEFT_TAB {
+        TAB
+    } else if modifiers & (MOD_CTRL | MOD_SUPER) != 0 && is_lower_letter(keyval) {
+        keyval - 0x20
+    } else {
+        keyval
+    };
+    Some((keysym, modifiers, state & IBUS_RELEASE_MASK != 0))
 }
 
 // ---------------------------------------------------------------------------
@@ -527,4 +586,116 @@ pub fn key_from_string(text: &str) -> Option<(u32, u32)> {
     }
     let keysym = keysym_from_name(name)?;
     Some((keysym, modifiers))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LOCK: u32 = 1 << 1;
+    const MOD2: u32 = 1 << 4;
+    const HANDLED: u32 = 1 << 24;
+    const FORWARD: u32 = 1 << 25;
+    const BUTTON1: u32 = 1 << 8;
+    const BUTTON5: u32 = 1 << 12;
+
+    /// A mapped IBus key: (keysym, modifiers, release)
+    type Mapped = (u32, u32, bool);
+
+    /// (keyval, state) and the expected mapping
+    const IBUS_TABLE: &[((u32, u32), Mapped)] = &[
+        // E3: Ctrl with a letter is the same key whatever its case.
+        ((0x6A, MOD_CTRL), (0x4A, MOD_CTRL, false)),
+        (
+            (0x4A, MOD_CTRL | MOD_SHIFT),
+            (0x4A, MOD_SHIFT | MOD_CTRL, false),
+        ),
+        ((0x4A, MOD_CTRL | LOCK), (0x4A, MOD_CTRL, false)),
+        ((0x6A, MOD_CTRL | MOD2), (0x4A, MOD_CTRL, false)),
+        // Shift alone keeps the keyval.
+        ((0x4B, MOD_SHIFT), (0x4B, MOD_SHIFT, false)),
+        ((0x6B, MOD_SHIFT), (0x6B, MOD_SHIFT, false)),
+        // Super, as MOD4 (X11) or SUPER (GTK4).
+        ((0x61, IBUS_MOD4_MASK), (0x41, MOD_SUPER, false)),
+        ((0x61, IBUS_SUPER_MASK), (0x41, MOD_SUPER, false)),
+        // Alt alone keeps the keyval.
+        ((0x64, MOD_ALT), (0x64, MOD_ALT, false)),
+        (
+            (0x44, MOD_ALT | MOD_SHIFT),
+            (0x44, MOD_SHIFT | MOD_ALT, false),
+        ),
+        // Release.
+        ((0x6A, MOD_CTRL | IBUS_RELEASE_MASK), (0x4A, MOD_CTRL, true)),
+        ((0x61, IBUS_RELEASE_MASK), (0x61, 0, true)),
+        // ISO_Left_Tab is Tab.
+        ((ISO_LEFT_TAB, MOD_SHIFT), (TAB, MOD_SHIFT, false)),
+        // Non-printing keys are as they are.
+        ((0xFF0D, 0), (0xFF0D, 0, false)),
+        ((0xFF08, 0), (0xFF08, 0, false)),
+        ((0xFF0D, MOD_CTRL), (0xFF0D, MOD_CTRL, false)),
+        // Plain letters and digits.
+        ((0x61, 0), (0x61, 0, false)),
+        ((0x31, MOD_CTRL), (0x31, MOD_CTRL, false)),
+        // Other bits are dropped.
+        (
+            (0x61, HANDLED | FORWARD | BUTTON1 | BUTTON5),
+            (0x61, 0, false),
+        ),
+        (
+            (0x6A, MOD_CTRL | HANDLED | FORWARD),
+            (0x4A, MOD_CTRL, false),
+        ),
+        ((0x61, LOCK | MOD2 | (1 << 5) | (1 << 7)), (0x61, 0, false)),
+    ];
+
+    #[test]
+    fn ibus_key_map_table() {
+        for &((keyval, state), expected) in IBUS_TABLE {
+            assert_eq!(
+                keysym_from_ibus_key(keyval, 0, state),
+                Some(expected),
+                "keyval {keyval:#X}, state {state:#X}"
+            );
+        }
+    }
+
+    #[test]
+    fn ibus_key_map_ignores_the_keycode() {
+        for &((keyval, state), expected) in IBUS_TABLE {
+            assert_eq!(keysym_from_ibus_key(keyval, 44, state), Some(expected));
+        }
+    }
+
+    #[test]
+    fn ibus_key_map_keyval_zero_is_no_key() {
+        assert_eq!(keysym_from_ibus_key(0, 0, 0), None);
+        assert_eq!(
+            keysym_from_ibus_key(0, 36, MOD_CTRL | IBUS_RELEASE_MASK),
+            None
+        );
+    }
+
+    #[test]
+    fn ibus_key_map_modifiers_are_only_the_four_bits() {
+        for bit in 0..32 {
+            let (_, modifiers, _) = keysym_from_ibus_key(0x61, 0, 1 << bit).unwrap();
+            assert_eq!(modifiers & !MOD_MASK, 0, "bit {bit}");
+        }
+    }
+
+    #[test]
+    fn ibus_key_map_ctrl_letters_match_normalize_key() {
+        // The mapped Ctrl/Super letters compare equal to their normalized
+        // trigger key (Ctrl+j as written in the settings).
+        for keyval in 0x61..=0x7A_u32 {
+            for state in [MOD_CTRL, MOD_CTRL | LOCK] {
+                let (sym, mods, _) = keysym_from_ibus_key(keyval, 0, state).unwrap();
+                assert_eq!((sym, mods), normalize_key(keyval, MOD_CTRL));
+            }
+            let (sym, mods, _) =
+                keysym_from_ibus_key(keyval - 0x20, 0, MOD_CTRL | MOD_SHIFT).unwrap();
+            assert_eq!(sym, keyval - 0x20);
+            assert_eq!(mods, MOD_CTRL | MOD_SHIFT);
+        }
+    }
 }

@@ -48,6 +48,16 @@ and Super `0x40`.
   `ToUnicodeEx` gives with the modifiers as they are, `ch_plain` the one with Ctrl and Alt
   released (0 when none). Returns 1 after writing both outputs; 0 for a key with no keysym, a
   NULL output or on panic, and nothing is written then.
+- `int sekka_keysym_from_ibus_key(uint32_t keyval, uint32_t keycode, uint32_t state, uint32_t *out_keysym, uint32_t *out_modifiers, int *out_is_release);`
+  — a pure function that reads an IBus key event (keyval, keycode, state) as the keysym,
+  modifiers and release flag of `sekka_context_handle_key` and `sekka_context_query_key`. The
+  result is the key fcitx5-sekka passes to libsekka for the same event. Only Shift `0x1`, Ctrl
+  `0x4`, Alt `0x8` and Super `0x40` (MOD4 `1 << 6` or SUPER `1 << 26`) are kept; Caps Lock, Num
+  Lock and the other bits are dropped. With Ctrl or Super a lowercase letter becomes uppercase,
+  ISO_Left_Tab becomes Tab, and any other keyval is as it is. `out_is_release` is 1 when `state`
+  has `1 << 30` (release), otherwise 0. `keycode` does not affect the result for now. Returns 1
+  after writing the three outputs; 0 for a NULL output, keyval 0 or on panic, and nothing is
+  written then.
 - `int sekka_key_from_string(const char *text, uint32_t *out_keysym, uint32_t *out_modifiers);`
   — reads a key string written the way fcitx5 writes it (`Control+j`, `semicolon`,
   `Shift+space`) as a keysym and modifiers. The modifiers `Control`, `Alt`, `Shift` and `Super`,
