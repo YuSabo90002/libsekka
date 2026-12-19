@@ -191,6 +191,55 @@ impl RomajiConverter {
 /// passes `.` through as `.`) still uses `try_convert` (via `romaji_to_kana`).
 /// `try_convert` itself is unchanged.
 pub fn is_strictly_convertible(input: &str) -> bool {
+    strict_tail(input).is_some_and(|tail| tail.is_empty() || tail == "n")
+}
+
+/// How a romaji input ends, for the real-time guide
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RomajiEnding {
+    /// Every character converts ([`is_strictly_convertible`] is `true`)
+    Complete,
+    /// Every character converts so far, but the last ones wait for more input
+    /// (a consonant typed without its vowel, such as the `h` of `koreh`)
+    Pending,
+    /// A character can never convert, whatever comes next
+    Dead,
+}
+
+/// Tells how `input` ends: complete, waiting for more input, or past any romaji
+///
+/// The same walk as [`is_strictly_convertible`] (case is ignored), so `Complete`
+/// is exactly the inputs it accepts.
+pub fn romaji_ending(input: &str) -> RomajiEnding {
+    match strict_tail(input) {
+        None => RomajiEnding::Dead,
+        Some(tail) if tail.is_empty() || tail == "n" => RomajiEnding::Complete,
+        Some(_) => RomajiEnding::Pending,
+    }
+}
+
+/// The longest start of `input` that is complete romaji, for an input that is
+/// [`RomajiEnding::Pending`]
+///
+/// Drops the last character until what is left is no longer pending (`koreh` ->
+/// `kore`, `itt` -> `i`, `ky` -> ``). Returns `None` when `input` is not pending.
+/// `input` is romaji typed on the keyboard, so every character is one byte wide
+/// when it is pending.
+pub fn complete_prefix(input: &str) -> Option<&str> {
+    if romaji_ending(input) != RomajiEnding::Pending {
+        return None;
+    }
+    let mut end = input.len();
+    while end > 0 && romaji_ending(&input[..end]) == RomajiEnding::Pending {
+        end -= 1;
+    }
+    Some(&input[..end])
+}
+
+/// Walks `input` through the romaji table as [`is_strictly_convertible`] does and
+/// returns the part still waiting for more input (`""` when nothing is left, `"n"`
+/// for a trailing `n`), or `None` when a character can never convert
+fn strict_tail(input: &str) -> Option<String> {
     let conv = RomajiConverter::new();
     let mut buffer = String::new();
 
@@ -239,11 +288,11 @@ pub fn is_strictly_convertible(input: &str) -> bool {
             }
 
             // try_convert would pass the character through here; the strict check returns false.
-            return false;
+            return None;
         }
     }
 
-    buffer.is_empty() || buffer == "n"
+    Some(buffer)
 }
 
 /// Converts a whole romaji string into kana
@@ -816,6 +865,51 @@ mod tests {
                 "input={:?}",
                 input
             );
+        }
+    }
+
+    #[test]
+    fn romaji_ending_tells_complete_pending_and_dead() {
+        use RomajiEnding::{Complete, Dead, Pending};
+        for (input, expected) in [
+            ("", Complete),
+            ("kore", Complete),
+            ("kon", Complete), // a trailing "n" becomes "ん"
+            ("Kanji", Complete),
+            ("koreh", Pending),
+            ("ky", Pending),
+            ("itt", Pending), // the sokuon is out, the "t" waits for its vowel
+            ("kaK", Pending),
+            ("the", Dead),
+            ("nihonog", Pending), // "g" may still become "ga"
+            ("nihongp", Dead),
+            ("2023", Dead),
+            ("kore.", Dead),
+        ] {
+            assert_eq!(romaji_ending(input), expected, "input={:?}", input);
+            assert_eq!(
+                is_strictly_convertible(input),
+                expected == Complete,
+                "input={:?}",
+                input
+            );
+        }
+    }
+
+    #[test]
+    fn complete_prefix_drops_the_pending_tail() {
+        for (input, expected) in [
+            ("koreh", Some("kore")),
+            ("korehaar", Some("korehaa")),
+            ("itt", Some("i")),
+            ("kank", Some("kan")),
+            ("ky", Some("")),
+            ("Sh", Some("")),
+            ("kaK", Some("ka")),
+            ("kore", None),
+            ("the", None),
+        ] {
+            assert_eq!(complete_prefix(input), expected, "input={:?}", input);
         }
     }
 

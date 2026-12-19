@@ -512,6 +512,10 @@ pub struct SekkaContext {
     /// (D-230). Only the top-level context ever sets it - the inner contexts of
     /// word registration are created by `SekkaContext::new()` and keep `None`.
     guide_deadline: Option<Instant>,
+    /// When the last key reached this context (`note_key_at`), for the always-on
+    /// guide: a consonant waiting for its vowel keeps the last guide until
+    /// `GUIDE_SETTLE` after it. Only the top-level context ever sets it.
+    last_key_at: Option<Instant>,
     /// The hint key in effect (M012), or `None` when hints are off. Read when the
     /// candidates are built (Ctrl-J, the guide), so a change made while typing
     /// applies from the next Ctrl-J.
@@ -567,6 +571,13 @@ const REGISTRATION_LABEL: &str = "登録 ";
 /// How long the real-time guide stays on after the last trigger key (GUIDE-02 /
 /// D-229). Upstream kiyoka/sekka uses the same 30 seconds.
 pub const GUIDE_WINDOW: Duration = Duration::from_secs(30);
+
+/// How long the always-on guide keeps the last guide while a consonant waits
+/// for its vowel, before it shows what Ctrl-J gives for the input as it is.
+/// Typing goes on faster than this (the average gap between two keys is about
+/// 240 ms, Dhakal et al., CHI 2018), so while typing on the guide does not
+/// change at each consonant, and once the typing stops it shows the real result.
+pub const GUIDE_SETTLE: Duration = Duration::from_millis(400);
 
 /// One step of word registration (D-170/D-171/D-172, ARCHITECTURE case C)
 ///
@@ -718,6 +729,7 @@ impl SekkaContext {
             last_commit: None,
             registration: None,
             guide_deadline: None,
+            last_key_at: None,
             hint_key: None,
             sticky_key: None,
             selection_keys: DEFAULT_SELECTION_KEYS.chars().collect(),
@@ -1711,6 +1723,100 @@ impl SekkaContext {
         Some(format!("[{}]", first.display))
     }
 
+    // === Always-on real-time guide ===
+
+    /// Records that a key reached this context at `now`
+    ///
+    /// The C ABI calls this for every key press and every trigger, whether or not
+    /// the key is consumed. The clock is a plain argument so that unit tests can
+    /// place the settle boundary exactly without sleeping.
+    pub fn note_key_at(&mut self, now: Instant) {
+        self.last_key_at = Some(now);
+    }
+
+    /// The romaji the guide is about: the buffer without a held `/` at its head,
+    /// or `None` when no guide is shown (registering a word, the commit display,
+    /// reselecting, nothing typed)
+    fn guide_input(&self) -> Option<&str> {
+        if self.registration.is_some()
+            || self.state != ConversionState::Input
+            || self.last_commit.is_some()
+        {
+            return None;
+        }
+        // Without dropping the held `/` the input would fall into the symbol branch.
+        let typed = self
+            .romaji_buffer
+            .strip_prefix('/')
+            .unwrap_or(&self.romaji_buffer);
+        (!typed.is_empty()).then_some(typed)
+    }
+
+    /// The guide for `typed`: the first candidate Ctrl-J would stage, wrapped in
+    /// `[` `]`, or `None` when there is none or when it is only the typed letters
+    /// in another width (Ctrl-J would change nothing worth seeing)
+    fn guide_for(&self, typed: &str) -> Option<String> {
+        if typed.is_empty() {
+            return None;
+        }
+        let built = self.build_conversion(typed);
+        let first = built.candidates.first()?;
+        if matches!(
+            first.kind,
+            CandidateKind::AlphabetZenkaku | CandidateKind::AlphabetHankaku
+        ) {
+            return None;
+        }
+        Some(format!("[{}]", first.display))
+    }
+
+    /// Whether the typing has stopped long enough at `now` for a waiting
+    /// consonant to show its own result
+    fn guide_settled_at(&self, now: Instant) -> bool {
+        match self.last_key_at {
+            Some(at) => now.saturating_duration_since(at) >= GUIDE_SETTLE,
+            None => true,
+        }
+    }
+
+    /// The always-on guide at `now`
+    ///
+    /// No window: it is shown whenever something is typed, except while
+    /// registering a word, in the commit display and while reselecting. When the
+    /// romaji ends complete (a vowel, or a trailing `n`) or can no longer be romaji,
+    /// it is what Ctrl-J would stage now. While a consonant waits for its vowel it
+    /// is the guide of the input without that consonant (`koreh` shows the guide
+    /// of `kore`), until the typing has stopped for `GUIDE_SETTLE`; then it is
+    /// what Ctrl-J would stage now ([`settled_guide`](Self::settled_guide)). A
+    /// first candidate that is only the typed letters in another width is not
+    /// shown. Takes `&self` and records no learning, so computing it changes
+    /// nothing.
+    pub fn live_guide_at(&self, now: Instant) -> Option<String> {
+        let typed = self.guide_input()?;
+        match crate::romaji::complete_prefix(typed) {
+            Some(held) if !self.guide_settled_at(now) => self.guide_for(held),
+            _ => self.guide_for(typed),
+        }
+    }
+
+    /// What the always-on guide shows once the typing stops: what Ctrl-J would
+    /// stage for the input as it is (the same rules as
+    /// [`live_guide_at`](Self::live_guide_at))
+    pub fn settled_guide(&self) -> Option<String> {
+        self.guide_for(self.guide_input()?)
+    }
+
+    /// How long from `now` until the always-on guide may change without a key,
+    /// or `None` when it will not (no consonant waiting, or the wait is over)
+    pub fn live_guide_change_at(&self, now: Instant) -> Option<Duration> {
+        let typed = self.guide_input()?;
+        crate::romaji::complete_prefix(typed)?;
+        let at = self.last_key_at?;
+        (at + GUIDE_SETTLE)
+            .checked_duration_since(now)
+            .filter(|left| !left.is_zero())
+    }
+
     /// A copy of this context for answering "what would this key do" without
     /// doing it (the key query of the C ABI)
     ///
@@ -1750,6 +1856,7 @@ impl SekkaContext {
                 })
             }),
             guide_deadline: self.guide_deadline,
+            last_key_at: self.last_key_at,
             hint_key: self.hint_key,
             sticky_key: self.sticky_key,
             selection_keys: self.selection_keys.clone(),
@@ -3915,6 +4022,122 @@ mod tests {
         assert_eq!(ctx.guide_remaining_at(t0 + Duration::from_secs(1)), None);
         guide_type(&mut ctx, "Eigo");
         assert_eq!(ctx.guide_text_at(t0 + Duration::from_secs(1)), None);
+    }
+
+    // === Always-on real-time guide tests ===
+
+    /// Types `text` as ordinary key input, noting each key at `at`, as the C ABI
+    /// does.
+    fn live_type(ctx: &mut SekkaContext, text: &str, at: Instant) {
+        for ch in text.chars() {
+            ctx.note_key_at(at);
+            ctx.process_key(ch, false);
+        }
+    }
+
+    #[test]
+    fn live_guide_needs_no_trigger() {
+        // There is no window: the guide is shown from the first key, before any
+        // Ctrl-J, and long after the last one.
+        let t0 = Instant::now();
+        let mut ctx = guide_test_context();
+        live_type(&mut ctx, "Nihongo", t0);
+        assert_eq!(ctx.live_guide_at(t0), Some("[日本語]".to_string()));
+        assert_eq!(
+            ctx.live_guide_at(t0 + Duration::from_secs(3600)),
+            Some("[日本語]".to_string())
+        );
+
+        let mut lower = guide_test_context();
+        live_type(&mut lower, "nihongo", t0);
+        assert_eq!(lower.live_guide_at(t0), Some("[にほんご]".to_string()));
+    }
+
+    #[test]
+    fn live_guide_keeps_the_last_guide_while_a_consonant_waits() {
+        // `nihongoh`: the "h" waits for its vowel, so until the settle time the
+        // guide is that of `nihongo`; then it is what Ctrl-J gives for
+        // `nihongoh` as it is, which is only the letters in full width, so nothing.
+        let t0 = Instant::now();
+        let mut ctx = guide_test_context();
+        live_type(&mut ctx, "nihongoh", t0);
+        let just_before = t0 + GUIDE_SETTLE - Duration::from_millis(1);
+        assert_eq!(
+            ctx.live_guide_at(just_before),
+            Some("[にほんご]".to_string())
+        );
+        assert_eq!(ctx.live_guide_at(t0 + GUIDE_SETTLE), None);
+        assert_eq!(ctx.settled_guide(), None);
+    }
+
+    #[test]
+    fn live_guide_shows_the_settled_result_after_the_settle_time() {
+        // `kanJ` (`kanJi` being typed): the "J" waits for its vowel, so while
+        // typing on the guide is that of `kan`; once the typing stops it is what
+        // Ctrl-J gives for `kanJ` as it is: the stem with the typed okurigana.
+        let t0 = Instant::now();
+        let mut ctx = guide_test_context();
+        live_type(&mut ctx, "kanJ", t0);
+        assert_eq!(
+            ctx.live_guide_at(t0 + Duration::from_millis(100)),
+            Some("[かん]".to_string())
+        );
+        assert_eq!(ctx.settled_guide(), Some("[感j]".to_string()));
+        assert_eq!(
+            ctx.live_guide_at(t0 + GUIDE_SETTLE),
+            Some("[感j]".to_string())
+        );
+    }
+
+    #[test]
+    fn live_guide_shows_nothing_when_only_a_consonant_is_typed() {
+        // `ky` waits for its vowel and nothing before it is complete, so nothing
+        // is shown until the typing stops.
+        let t0 = Instant::now();
+        let mut ctx = guide_test_context();
+        live_type(&mut ctx, "ky", t0);
+        assert_eq!(ctx.live_guide_at(t0), None);
+    }
+
+    #[test]
+    fn live_guide_hides_letters_in_another_width() {
+        // `the` can no longer be romaji, and Ctrl-J would only widen the letters.
+        let t0 = Instant::now();
+        let mut ctx = guide_test_context();
+        live_type(&mut ctx, "the", t0);
+        assert_eq!(ctx.live_guide_at(t0), None);
+        assert_eq!(ctx.live_guide_change_at(t0), None);
+    }
+
+    #[test]
+    fn live_guide_change_is_counted_from_the_last_key() {
+        let t0 = Instant::now();
+        let mut ctx = guide_test_context();
+        live_type(&mut ctx, "nihongo", t0);
+        // Complete romaji: nothing changes without a key.
+        assert_eq!(ctx.live_guide_change_at(t0), None);
+        let t1 = t0 + Duration::from_millis(50);
+        live_type(&mut ctx, "h", t1);
+        assert_eq!(
+            ctx.live_guide_change_at(t1 + Duration::from_millis(100)),
+            Some(GUIDE_SETTLE - Duration::from_millis(100))
+        );
+        assert_eq!(ctx.live_guide_change_at(t1 + GUIDE_SETTLE), None);
+    }
+
+    #[test]
+    fn live_guide_is_hidden_in_the_commit_display_and_after_a_reset() {
+        let t0 = Instant::now();
+        let mut ctx = guide_test_context();
+        live_type(&mut ctx, "Nihongo", t0);
+        ctx.process_key('\0', true);
+        assert_eq!(ctx.live_guide_at(t0), None);
+        assert_eq!(ctx.settled_guide(), None);
+
+        let mut reset = guide_test_context();
+        live_type(&mut reset, "Nihongo", t0);
+        reset.reset();
+        assert_eq!(reset.live_guide_at(t0), None);
     }
 
     // === Empty input handling tests ===

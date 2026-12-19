@@ -1384,6 +1384,9 @@ fn process_press(ctx: &mut SekkaContextFfi, keysym: u32, modifiers: u32) -> c_in
     {
         ctx.ctx.stop_guide();
     }
+    // The always-on guide keeps the last guide while a consonant waits for its
+    // vowel, counted from the last key.
+    ctx.ctx.note_key_at(Instant::now());
 
     // #9: the notice left by the last Ctrl-X stays until this key, and while
     // Ctrl-X waits for a selection key or for Enter / Esc every key goes to it.
@@ -1462,6 +1465,7 @@ fn process_trigger(ctx: &mut SekkaContextFfi) -> c_int {
     // empty buffer, a lone held `/`, reselection and conversion inside word
     // registration.
     ctx.ctx.extend_guide();
+    ctx.ctx.note_key_at(Instant::now());
 
     // #9: as in `process_press`. While picking the candidate to delete the
     // trigger moves to the next page, as it does in the candidate window;
@@ -2290,6 +2294,93 @@ pub unsafe extern "C" fn sekka_context_get_guide(ctx: *mut SekkaContextFfi) -> *
         }
     }))
     .unwrap_or(ptr::null_mut())
+}
+
+/// Returns the always-on real-time guide for the romaji typed so far
+///
+/// Unlike `sekka_context_get_guide` there is no window: whenever romaji is typed
+/// this is the first candidate Ctrl-J would stage, wrapped in brackets (e.g.
+/// `[日本語]`), with two exceptions. A first candidate that is only the typed
+/// letters in another width is not shown. While a consonant waits for its vowel,
+/// the guide of the input without that consonant is shown instead, until the
+/// typing has stopped for a moment (`sekka_context_live_guide_change_ms` tells
+/// when); then the result of the input as it is. In the commit display, while
+/// reselecting, while registering a word and with nothing typed it is an empty
+/// string (never NULL for a valid context), and the caller shows nothing. The
+/// caller must release the returned string with `sekka_free_string`. Returns NULL
+/// for a NULL pointer or on panic.
+///
+/// # Safety
+/// `ctx` must be NULL or an unfreed pointer returned by `sekka_context_new`.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_context_get_live_guide(ctx: *mut SekkaContextFfi) -> *mut c_char {
+    if ctx.is_null() {
+        return ptr::null_mut();
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = unsafe { &*ctx };
+        let guide = ctx.ctx.live_guide_at(Instant::now()).unwrap_or_default();
+        match CString::new(guide) {
+            Ok(cstr) => cstr.into_raw(),
+            Err(_) => ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Returns what the always-on guide shows once the typing stops
+///
+/// The same as `sekka_context_get_live_guide` after
+/// `sekka_context_live_guide_change_ms` has passed without a key, for a frontend
+/// that cannot ask again then (it gets both now and switches itself). An empty
+/// string when nothing is shown then. The caller must release the returned string
+/// with `sekka_free_string`. Returns NULL for a NULL pointer or on panic.
+///
+/// # Safety
+/// `ctx` must be NULL or an unfreed pointer returned by `sekka_context_new`.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_context_get_settled_guide(ctx: *mut SekkaContextFfi) -> *mut c_char {
+    if ctx.is_null() {
+        return ptr::null_mut();
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = unsafe { &*ctx };
+        let guide = ctx.ctx.settled_guide().unwrap_or_default();
+        match CString::new(guide) {
+            Ok(cstr) => cstr.into_raw(),
+            Err(_) => ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Returns the milliseconds until the always-on guide may change without a key
+///
+/// While a consonant waits for its vowel, the time left until the guide shows
+/// the result of the input as it is; the caller asks
+/// `sekka_context_get_live_guide` again then. Rounded up so that a timer armed
+/// with it never fires early. 0 when the guide will not change without a key.
+/// Returns 0 for a NULL pointer or on panic.
+///
+/// # Safety
+/// `ctx` must be NULL or an unfreed pointer returned by `sekka_context_new`.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_context_live_guide_change_ms(ctx: *mut SekkaContextFfi) -> c_int {
+    if ctx.is_null() {
+        return 0;
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = unsafe { &*ctx };
+        match ctx.ctx.live_guide_change_at(Instant::now()) {
+            Some(left) => {
+                // Cap before adding the rounding 1 so the addition cannot overflow.
+                let capped = left.as_millis().min((c_int::MAX - 1) as u128) as c_int;
+                capped + 1
+            }
+            None => 0,
+        }
+    }))
+    .unwrap_or(0)
 }
 
 /// Returns the line about deleting a dictionary entry with Ctrl-X (#9)
@@ -9327,6 +9418,48 @@ mod tests {
             assert_ne!(got, body.candidates);
             sekka_context_reset(ctx);
             free_handles(handles);
+        }
+    }
+
+    #[test]
+    fn the_live_guide_needs_no_trigger_and_holds_a_waiting_consonant() {
+        unsafe {
+            let ctx = sekka_context_new();
+            for ch in "nihongo".chars() {
+                sekka_context_process_key_event(ctx, ch as u32, 0, 0);
+            }
+            let live = sekka_context_get_live_guide(ctx);
+            assert_eq!(CStr::from_ptr(live).to_str().unwrap(), "[にほんご]");
+            sekka_free_string(live);
+            assert_eq!(sekka_context_live_guide_change_ms(ctx), 0);
+            // The windowed guide is unchanged: no trigger, no guide.
+            let windowed = sekka_context_get_guide(ctx);
+            assert_eq!(CStr::from_ptr(windowed).to_str().unwrap(), "");
+            sekka_free_string(windowed);
+
+            // The "h" waits for its vowel: the guide of `nihongo` stays, the
+            // settled guide (only the letters in full width) is empty, and the
+            // change comes within the settle time.
+            sekka_context_process_key_event(ctx, 'h' as u32, 0, 0);
+            let live = sekka_context_get_live_guide(ctx);
+            assert_eq!(CStr::from_ptr(live).to_str().unwrap(), "[にほんご]");
+            sekka_free_string(live);
+            let settled = sekka_context_get_settled_guide(ctx);
+            assert_eq!(CStr::from_ptr(settled).to_str().unwrap(), "");
+            sekka_free_string(settled);
+            let change = sekka_context_live_guide_change_ms(ctx);
+            let settle_ms = crate::context::GUIDE_SETTLE.as_millis() as c_int;
+            assert!(change > 0 && change <= settle_ms + 1, "change={change}");
+            sekka_context_free(ctx);
+        }
+    }
+
+    #[test]
+    fn the_live_guide_functions_accept_null() {
+        unsafe {
+            assert!(sekka_context_get_live_guide(ptr::null_mut()).is_null());
+            assert!(sekka_context_get_settled_guide(ptr::null_mut()).is_null());
+            assert_eq!(sekka_context_live_guide_change_ms(ptr::null_mut()), 0);
         }
     }
 
