@@ -34,4 +34,4 @@ No package is provided for these releases. fcitx5-sekka needs fcitx5 5.1.13 or l
 - RHEL 8, 9 and 10 (including EPEL): no fcitx5 packages are available.
 - Any architecture other than x86_64.
 
-On other distributions whose fcitx5 is 5.1.13 or later (for example Arch Linux, openSUSE Tumbleweed or Debian testing), build from source as described in the README. On Nix and NixOS, use the flake in this repository (see the README).
+On other distributions whose fcitx5 is 5.1.13 or later (for example Arch Linux, openSUSE Tumbleweed or Debian testing), build from source as described in docs/build.md (https://github.com/YuSabo90002/libsekka/blob/master/docs/build.en.md). On Nix and NixOS, use the flake in this repository as described in docs/install.md (https://github.com/YuSabo90002/libsekka/blob/master/docs/install.en.md).
