@@ -23,7 +23,8 @@ conversion happens, so there is no mode-switching key.
 | `kanJi` | inner uppercase -> conversion with okurigana | 感じ |
 | `OkonaU` | leading and trailing uppercase -> okurigana marker | 行う |
 | `2023` | digits only -> exactly 4 candidates | ２０２３ / 2023 / 二〇二三 / 二千二十三 |
-| `2023nen` | digit-leading -> `#`-substituted lookup | 二千二十三年 |
+| `2023nen` | leading digits -> words with a number | ２０２３年 / 2023年 / 二千二十三年 / … |
+| `Dai3kai` | with an uppercase letter, digits may stand anywhere | 第３回 / 第3回 / 第三回 / … |
 | `.` | symbol -> the dictionary's symbol candidates | ． / ・ / 。 / … |
 
 Candidate search has four stages, following upstream:

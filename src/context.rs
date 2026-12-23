@@ -254,7 +254,8 @@ fn replace_digit_runs_with_hash(raw: &str) -> (String, Vec<String>) {
 /// `sharp_number(marker string, &num_runs[i])`.
 /// **The pairing is by position of appearance, not by the marker's number** - the N in
 /// `#N` is the conversion type the dictionary specifies (`#1` full-width / `#2` per-digit
-/// kanji numerals / `#3` positional kanji numerals / anything else no conversion), not
+/// kanji numerals / `#3` positional kanji numerals / `#8` commas every three digits /
+/// anything else no conversion), not
 /// "which digit run this is". To avoid the accident of inserting the wrong number in a
 /// word where the same `#3` appears twice, the result is built by walking the original
 /// character positions exactly once rather than by a value-based replacement like
@@ -296,6 +297,16 @@ fn substitute_sharp_markers(word: &str, num_runs: &[String]) -> Option<String> {
     }
 
     Some(result)
+}
+
+/// Whether a dictionary candidate still shows a number marker (`#0`, `#1`, ...) that has
+/// no digits to stand for
+///
+/// Only a word filed under a reading containing `#` holds number markers. A word under an
+/// ordinary reading that happens to spell `#1` (one the user registered, say) is plain
+/// text.
+fn has_unfilled_marker(candidate: &Candidate) -> bool {
+    candidate.reading.contains('#') && substitute_sharp_markers(&candidate.display, &[]).is_none()
 }
 
 /// The unsent committed candidate placed in the preedit in the commit display state
@@ -2776,6 +2787,8 @@ impl SekkaContext {
 
                 let mut list =
                     self.lookup_dictionary(&stem_romaji, &stem_kana, &okuri_kana, &okuri_romaji);
+                list.retain(|c| !has_unfilled_marker(c));
+                self.append_number_candidates(romaji, &mut list);
                 list.push(hiragana_candidate(&full_kana));
                 list.push(katakana_candidate(&full_kana));
                 list.push(alphabet_zenkaku_candidate(romaji));
@@ -2873,22 +2886,56 @@ impl SekkaContext {
     /// note the asymmetry with branch 3, RESEARCH.md Pitfall 6). No kana or katakana
     /// candidate is built and the candidates are not reordered (D-23/D-24).
     fn build_number_prefixed_candidates(&self, raw_input: &str) -> Vec<Candidate> {
-        let (replaced, num_runs) = replace_digit_runs_with_hash(raw_input);
-        let reading = romaji_to_kana(&replaced);
-
-        let dict_candidates = self.lookup_dictionary(&replaced, &reading, "", "");
-
-        let mut list: Vec<Candidate> = dict_candidates
-            .into_iter()
-            .filter_map(|cand| {
-                substitute_sharp_markers(&cand.display, &num_runs)
-                    .map(|display| Candidate { display, ..cand })
-            })
-            .collect();
-
+        let mut list = self.lookup_numbers(raw_input);
         list.push(alphabet_zenkaku_candidate(raw_input));
         list.push(alphabet_hankaku_candidate(raw_input));
         list
+    }
+
+    /// Looks up `romaji` with every digit run replaced by `#` and puts the digits back
+    /// into the words found
+    ///
+    /// The case of `romaji` is ignored. A word whose number of markers differs from the
+    /// number of digit runs is dropped. Words that read the same once the digits are in
+    /// (`#0` and `#8` below 1000, `#2` and `#3` for one digit) become one candidate.
+    fn lookup_numbers(&self, romaji: &str) -> Vec<Candidate> {
+        let (replaced, num_runs) = replace_digit_runs_with_hash(&romaji.to_ascii_lowercase());
+        let reading = romaji_to_kana(&replaced);
+
+        let mut list: Vec<Candidate> = Vec::new();
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for cand in self.lookup_dictionary(&replaced, &reading, "", "") {
+            if let Some(display) = substitute_sharp_markers(&cand.display, &num_runs) {
+                merge_candidate(&mut list, &mut seen, Candidate { display, ..cand });
+            }
+        }
+        list
+    }
+
+    /// Adds the number words of input containing uppercase and digits (`Dai3kai` -> 第３回,
+    /// `2023Nen` -> ２０２３年) to the candidates found for the input as typed
+    ///
+    /// The digits may stand anywhere in the input. The words found for the input as typed
+    /// come before the number words of the same match stage. Upstream sekka converts
+    /// numbers only in all-lowercase input that starts with a digit.
+    fn append_number_candidates(&self, romaji: &str, list: &mut Vec<Candidate>) {
+        let has_digit = romaji.contains(|c: char| c.is_ascii_digit());
+        let has_uppercase = romaji.contains(|c: char| c.is_ascii_uppercase());
+        if !has_digit || !has_uppercase {
+            return;
+        }
+        let mut seen: HashMap<String, usize> = list
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.display.clone(), i))
+            .collect();
+        for cand in self.lookup_numbers(romaji) {
+            // An abbreviation reading (`h#` -> 平成#0年) is taken only as an exact match, so
+            // that `H2O` does not become a year.
+            if match_stage(cand.tier) == 0 || !cand.reading.is_ascii() {
+                merge_candidate(list, &mut seen, cand);
+            }
+        }
     }
 
     /// Candidate building for input containing the prefix/suffix marker `>` (M005)
@@ -2909,6 +2956,7 @@ impl SekkaContext {
     fn build_affix_candidates(&self, romaji: &str) -> Vec<Candidate> {
         let reading = romaji_to_kana(&romaji.to_ascii_lowercase());
         let mut list = self.lookup_dictionary_exact(&reading);
+        list.retain(|c| !has_unfilled_marker(c));
         list.push(hiragana_candidate(&reading));
         list.push(katakana_candidate(&reading));
         list.push(alphabet_zenkaku_candidate(romaji));
@@ -2929,6 +2977,7 @@ impl SekkaContext {
     fn build_symbol_candidates(&self, romaji: &str) -> Vec<Candidate> {
         let reading = romaji_to_kana(romaji);
         let mut list = self.lookup_dictionary_exact(&reading);
+        list.retain(|c| !has_unfilled_marker(c));
         list.push(alphabet_zenkaku_candidate(romaji));
         list.push(alphabet_hankaku_candidate(romaji));
         list
@@ -5645,8 +5694,8 @@ mod tests {
     #[test]
     fn digit_leading_input_containing_uppercase_takes_branch_2() {
         // RESEARCH.md Pitfall 1: "2023Nen" contains uppercase, so it takes CaseBased
-        // (branch 2) and never enters the number branches. It gets the usual composition of
-        // dictionary lookup plus kana candidates plus alphabet candidates.
+        // (branch 2). It gets the usual composition of dictionary lookup (number words
+        // included) plus kana candidates plus alphabet candidates.
         assert_eq!(
             classify_input_shape("2023Nen"),
             InputShape::CaseBased,
@@ -5753,6 +5802,131 @@ mod tests {
             "#1年#2月 should map # 1 -> 12 and # 2 -> 34 positionally: {:?}",
             displays
         );
+    }
+
+    /// The candidate display strings of `romaji` with a dictionary of `(reading, word)`
+    fn displays_of(entries: &[(&str, &str)], romaji: &str) -> Vec<String> {
+        let mut dict = MockDictionary::new();
+        for (reading, word) in entries {
+            dict.add_entry(reading, word);
+        }
+        let mut ctx = SekkaContext::new();
+        ctx.add_dictionary(Arc::new(dict));
+        commit_then_reselect(&mut ctx, romaji);
+        ctx.get_candidates()
+            .iter()
+            .map(|c| c.display.clone())
+            .collect()
+    }
+
+    #[test]
+    fn input_without_digits_never_shows_a_number_marker() {
+        // `Sla` and `Sl` reach the reading `s#` through fuzzy search; `Syouwanen` is one
+        // character away from `しょうわ#ねん`; `#nen` is an exact match in the symbol branch.
+        let entries = [
+            ("s#", "昭和#0年"),
+            ("しょうわ#ねん", "昭和#1年"),
+            ("#ねん", "#1年"),
+            ("だい#", "第#3"),
+        ];
+        for romaji in ["Sla", "Sl", "S", "Syouwanen", "syouwanen", "Dai", "#nen"] {
+            let displays = displays_of(&entries, romaji);
+            assert!(
+                !displays
+                    .iter()
+                    .any(|d| ["#0", "#1", "#3"].iter().any(|m| d.contains(m))),
+                "{romaji}: a raw number marker is shown: {displays:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_marker_like_word_under_an_ordinary_reading_is_kept() {
+        assert_eq!(displays_of(&[("わだい", "話題#1")], "Wadai")[0], "話題#1");
+        // The words of the reading `#` itself: the marker goes, the plain sign stays.
+        let displays = displays_of(&[("#", "#1"), ("#", "＃")], "#");
+        assert_eq!(displays[0], "＃");
+        assert!(!displays.contains(&"#1".to_string()), "{displays:?}");
+    }
+
+    #[test]
+    fn uppercase_input_converts_digits_wherever_they_stand() {
+        let entries = [
+            ("だい#かい", "第#1回"),
+            ("へいせい#ねん", "平成#0年"),
+            ("#ねん", "#3年"),
+            ("s#", "昭和#0年"),
+            ("だい#", "第#3"),
+        ];
+        for (romaji, expected) in [
+            ("Dai3kai", "第３回"),
+            ("Dai3Kai", "第３回"),
+            ("Heisei3nen", "平成3年"),
+            ("Heisei3Nen", "平成3年"),
+            ("2023Nen", "二千二十三年"),
+            ("S50", "昭和50年"),
+            ("Dai10", "第十"),
+        ] {
+            let displays = displays_of(&entries, romaji);
+            assert_eq!(displays[0], expected, "{romaji}: {displays:?}");
+            assert!(
+                !displays.iter().any(|d| d.contains('#')),
+                "{romaji}: {displays:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_word_filed_with_its_digits_comes_before_the_number_words() {
+        let displays = displays_of(&[("f1", "Ｆ１"), ("f#", "第#0F")], "F1");
+        assert_eq!(displays[..2], ["Ｆ１", "第1F"], "{displays:?}");
+    }
+
+    #[test]
+    fn an_abbreviation_with_digits_matches_only_exactly() {
+        let entries = [("h#", "平成#0年")];
+        assert_eq!(displays_of(&entries, "H2")[0], "平成2年");
+        let displays = displays_of(&entries, "H2O");
+        assert!(!displays.contains(&"平成2年".to_string()), "{displays:?}");
+    }
+
+    #[test]
+    fn number_words_that_read_the_same_become_one_candidate() {
+        let entries = [("#えん", "#0円"), ("#えん", "#8円"), ("#えん", "#3円")];
+        assert_eq!(
+            displays_of(&entries, "500en"),
+            ["500円", "五百円", "５００ｅｎ", "500en"]
+        );
+        assert_eq!(
+            displays_of(&entries, "1000en"),
+            ["1000円", "1,000円", "千円", "１０００ｅｎ", "1000en"]
+        );
+    }
+
+    #[test]
+    fn learning_a_number_word_from_uppercase_input_records_the_raw_word() {
+        let mut master = MockDictionary::new();
+        master.add_entry("だい#かい", "第#1回");
+        master.add_entry("だい#かい", "第#3回");
+        let tmp = tempfile::tempdir().expect("failed to create a temporary directory");
+        let user_dict = Arc::new(
+            UserDict::open(tmp.path().join("user_dict"))
+                .expect("failed to open the user dictionary"),
+        );
+        let mut ctx = SekkaContext::new();
+        ctx.set_dictionaries(vec![Arc::new(master), user_dict.clone()]);
+
+        commit_then_reselect(&mut ctx, "Dai3kai");
+        ctx.next_candidate();
+        ctx.confirm();
+        assert!(ctx.flush_last_commit());
+        assert_eq!(ctx.poll_output().as_deref(), Some("第三回"));
+
+        let entries = user_dict.lookup("だい#かい").expect("lookup failed");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].word, "第#3回");
+        // The choice carries over to another number.
+        assert_eq!(commit_then_reselect(&mut ctx, "Dai4kai"), "第四回");
     }
 
     #[test]

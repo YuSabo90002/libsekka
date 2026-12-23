@@ -353,11 +353,12 @@ const KURAI2: [&str; 13] = [
 ];
 
 /// Performs the `#1`/`#2`/`#3` number conversions (ported from upstream
-/// `emacs/sekka-sharp-number.el:84-102`, D-21)
+/// `emacs/sekka-sharp-number.el:84-102`, D-21) and the `#8` one of SKK
 ///
 /// - `#1`: half-width to full-width (delegated to the existing `ascii_to_fullwidth`)
 /// - `#2`: map each digit independently to a kanji numeral (no positional weight)
 /// - `#3`: positional kanji numerals (`kansuuji`)
+/// - `#8`: a comma every three digits (`1234567` -> `1,234,567`)
 /// - anything else (an unknown type such as `#0`): no conversion (upstream's
 ///   `(t num-str)` fallback)
 ///
@@ -375,8 +376,22 @@ pub fn sharp_number(type_str: &str, num_str: &str) -> String {
             })
             .collect(),
         "#3" => kansuuji(num_str),
+        "#8" => group_by_three(num_str),
         _ => num_str.to_string(),
     }
+}
+
+/// Puts a comma every three digits, counted from the end
+fn group_by_three(num_str: &str) -> String {
+    let len = num_str.chars().count();
+    let mut result = String::new();
+    for (i, c) in num_str.chars().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 {
+            result.push(',');
+        }
+        result.push(c);
+    }
+    result
 }
 
 /// Positional kanji numerals (ported from upstream
@@ -1231,6 +1246,20 @@ mod tests {
             ("00", "〇"),
         ] {
             assert_eq!(sharp_number("#3", input), expected, "input={:?}", input);
+        }
+    }
+
+    #[test]
+    fn sharp_number_8_puts_a_comma_every_three_digits() {
+        for (input, expected) in [
+            ("", ""),
+            ("0", "0"),
+            ("999", "999"),
+            ("1000", "1,000"),
+            ("123456", "123,456"),
+            ("1234567", "1,234,567"),
+        ] {
+            assert_eq!(sharp_number("#8", input), expected, "input={:?}", input);
         }
     }
 
