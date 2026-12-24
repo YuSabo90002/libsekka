@@ -187,9 +187,8 @@ impl RomajiConverter {
 /// `true` (because `flush` will emit `ん`).
 ///
 /// This function is used only for the branch decision in
-/// `classify_input_shape`. Building dictionary keys (where the symbol branch
-/// passes `.` through as `.`) still uses `try_convert` (via `romaji_to_kana`).
-/// `try_convert` itself is unchanged.
+/// `classify_input_shape` and for whether the symbol rules apply
+/// (`romaji_to_kana`). A symbol rule (`.`, `z.`, ...) counts as convertible.
 pub fn is_strictly_convertible(input: &str) -> bool {
     strict_tail(input).is_some_and(|tail| tail.is_empty() || tail == "n")
 }
@@ -239,8 +238,24 @@ pub fn complete_prefix(input: &str) -> Option<&str> {
 /// Walks `input` through the romaji table as [`is_strictly_convertible`] does and
 /// returns the part still waiting for more input (`""` when nothing is left, `"n"`
 /// for a trailing `n`), or `None` when a character can never convert
+///
+/// A symbol rule (`SYMBOL_RULES`) ends the romaji before it, so romaji still
+/// waiting for more input there can never convert.
 fn strict_tail(input: &str) -> Option<String> {
     let conv = RomajiConverter::new();
+    let mut tail = String::new();
+    for piece in split_symbols(input) {
+        match piece {
+            Piece::Romaji(romaji) => tail = strict_romaji_tail(&conv, romaji)?,
+            Piece::Symbol(_) if tail.is_empty() || tail == "n" => tail.clear(),
+            Piece::Symbol(_) => return None,
+        }
+    }
+    Some(tail)
+}
+
+/// The walk of [`strict_tail`] over romaji without a symbol rule in it
+fn strict_romaji_tail(conv: &RomajiConverter, input: &str) -> Option<String> {
     let mut buffer = String::new();
 
     for ch in input.chars() {
@@ -300,16 +315,48 @@ fn strict_tail(input: &str) -> Option<String> {
 /// This is the one production romaji-to-kana conversion (stem, okurigana, a
 /// reading with digits replaced by `#`, and the buffer of symbol input). Tests
 /// call this instead of copying the steps (ROMA-08, D-216).
+///
+/// The symbol rules (`SYMBOL_RULES`) apply only when all of `romaji` converts
+/// ([`is_strictly_convertible`]): in anything else (`3.14`, `mr.`) every symbol
+/// stays as typed, so that a dictionary reading written with it is still found.
 pub fn romaji_to_kana(romaji: &str) -> String {
+    convert_pieces(if is_strictly_convertible(romaji) {
+        split_symbols(romaji)
+    } else {
+        vec![Piece::Romaji(romaji)]
+    })
+}
+
+/// Converts the stem and the okurigana of one input, split at the byte `at`
+///
+/// Like [`romaji_to_kana`] on each part, but the symbol rules apply only when the
+/// whole input converts: the `.` of `.NET` stays as typed.
+pub fn stem_and_okuri_to_kana(romaji: &str, at: usize) -> (String, String) {
+    let (stem, okuri) = romaji.split_at(at);
+    if is_strictly_convertible(romaji) {
+        (romaji_to_kana(stem), romaji_to_kana(okuri))
+    } else {
+        (
+            convert_pieces(vec![Piece::Romaji(stem)]),
+            convert_pieces(vec![Piece::Romaji(okuri)]),
+        )
+    }
+}
+
+/// Converts the pieces in order, each romaji part on its own
+fn convert_pieces(pieces: Vec<Piece<'_>>) -> String {
     let mut converter = RomajiConverter::new();
     let mut result = String::new();
-    for ch in romaji.chars() {
-        for s in converter.feed(ch) {
-            result.push_str(&s);
+    for piece in pieces {
+        match piece {
+            Piece::Symbol(output) => result.push_str(output),
+            Piece::Romaji(part) => {
+                for ch in part.chars() {
+                    result.extend(converter.feed(ch));
+                }
+                result.extend(converter.flush());
+            }
         }
-    }
-    for s in converter.flush() {
-        result.push_str(&s);
     }
     result
 }
@@ -620,18 +667,36 @@ fn build_romaji_rules() -> Vec<RomajiRule> {
     rules
 }
 
-/// The symbol rules: `z` + a key and the lone `[` / `]` (the corner brackets of
-/// the kana modes) from SKK (ddskk's `skk-rom-kana-base-rule-list`), and `c` + a
-/// digit for the circled numbers (SKKFEP's "丸数" setting)
+/// The symbol rules: the symbols of SKK's kana mode, typed as a part of the romaji
 ///
-/// They are not romaji rules: `romaji_to_kana`, `is_strictly_convertible` and the
-/// converter never read them, so a rule inside a longer input stays as typed.
-/// They apply only when the whole input of a conversion is exactly one rule, in
-/// lowercase (`symbol_rule_output`). Left out on purpose: `z;` (`;` is the
-/// default hint key), `zL` (an uppercase letter decides the conversion type),
-/// `z` + Space and `z1` to `z0`.
-pub(crate) const SYMBOL_RULES: [(&str, &str); 30] = [
-    ("z,", "\u{2025}"), // ‥
+/// They follow ddskk's `skk-rom-kana-base-rule-list` (`z` + a key and the
+/// single symbols), plus `c` + a digit for the circled numbers (SKKFEP's "丸数"
+/// setting). What differs from ddskk is on purpose: `z,` is the middle dot (`z/`
+/// is not a rule, as `/` is always the separator) and `..` is the two-dot leader,
+/// `...` and `!` are rules, and `z;`, `zL`, `z` + Space and `z0` are not.
+/// `(` `)` `{` `}` `*` have no kana in ddskk and are inserted as typed, so here
+/// they convert to themselves.
+///
+/// The rules are kept apart from the romaji table (`split_symbols`), so that a
+/// symbol never takes part in a sokuon (`zz.` is not `っ…`). They are matched in
+/// lowercase only (`Z.` is not a rule), the longest first.
+pub(crate) const SYMBOL_RULES: [(&str, &str); 42] = [
+    ("...", "\u{2026}"), // …
+    ("..", "\u{2025}"),  // ‥
+    (".", "。"),
+    (",", "、"),
+    ("?", "？"),
+    ("!", "！"),
+    (":", "："),
+    (";", "；"),
+    ("[", "「"),
+    ("]", "」"),
+    ("(", "("),
+    (")", ")"),
+    ("{", "{"),
+    ("}", "}"),
+    ("*", "*"),
+    ("z,", "・"),
     ("z.", "\u{2026}"), // …
     ("z-", "\u{301C}"), // 〜 (WAVE DASH)
     ("z[", "『"),
@@ -643,14 +708,11 @@ pub(crate) const SYMBOL_RULES: [(&str, &str); 30] = [
     ("z@", "◎"),
     ("z:", "\u{309C}"), // ゜
     ("zn", "ー"),
-    ("z/", "・"),
     ("z(", "（"),
     ("z)", "）"),
     ("z{", "【"),
     ("z}", "】"),
     ("z*", "※"),
-    ("[", "「"),
-    ("]", "」"),
     ("c1", "①"),
     ("c2", "②"),
     ("c3", "③"),
@@ -663,15 +725,58 @@ pub(crate) const SYMBOL_RULES: [(&str, &str); 30] = [
     ("c0", "⑩"),
 ];
 
-/// The symbol a symbol rule gives when `input` is exactly that rule's input
+/// A part of an input: romaji, or the output of one symbol rule
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Piece<'a> {
+    /// The romaji between two symbols (never empty)
+    Romaji(&'a str),
+    /// What a symbol rule gives
+    Symbol(&'static str),
+}
+
+/// Splits `input` into its symbols and the romaji between them
+fn split_symbols(input: &str) -> Vec<Piece<'_>> {
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    let mut at = 0;
+    while let Some(ch) = input[at..].chars().next() {
+        let rule = SYMBOL_RULES
+            .iter()
+            .filter(|(rule, _)| input[at..].starts_with(rule))
+            .max_by_key(|(rule, _)| rule.len());
+        match rule {
+            Some((rule, output)) => {
+                if start < at {
+                    pieces.push(Piece::Romaji(&input[start..at]));
+                }
+                pieces.push(Piece::Symbol(output));
+                at += rule.len();
+                start = at;
+            }
+            None => at += ch.len_utf8(),
+        }
+    }
+    if start < at {
+        pieces.push(Piece::Romaji(&input[start..]));
+    }
+    pieces
+}
+
+/// The symbols `input` converts to when it is made of symbol rules only
 ///
-/// `None` for anything else, including an uppercase spelling such as `Z.` and
-/// input with anything before or after the rule.
-pub fn symbol_rule_output(input: &str) -> Option<&'static str> {
-    SYMBOL_RULES
+/// `None` when there is anything else in it, and for empty input.
+pub fn symbols_only(input: &str) -> Option<String> {
+    let pieces = split_symbols(input);
+    if pieces.is_empty() {
+        return None;
+    }
+    pieces
         .iter()
-        .find(|(rule, _)| *rule == input)
-        .map(|(_, output)| *output)
+        .map(|piece| match piece {
+            Piece::Symbol(output) => Some(*output),
+            Piece::Romaji(_) => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -853,10 +958,11 @@ mod tests {
         for (input, expected) in [
             ("nihongodesu", true),
             ("kanji", true),
-            ("kon", true), // a lone trailing "n" is allowed (flush emits "ん")
-            ("kka", true), // sokuon
-            ("nihongodesu.", false),
-            (".", false),
+            ("kon", true),          // a lone trailing "n" is allowed (flush emits "ん")
+            ("kka", true),          // sokuon
+            ("nihongodesu.", true), // a symbol rule
+            (".", true),
+            ("nihongodesu@", false),
             ("2023", false), // digits are not in the romaji table
         ] {
             assert_eq!(
@@ -884,7 +990,11 @@ mod tests {
             ("nihonog", Pending), // "g" may still become "ga"
             ("nihongp", Dead),
             ("2023", Dead),
-            ("kore.", Dead),
+            ("kore.", Complete), // a symbol rule
+            ("3.14", Dead),
+            ("k.", Dead), // a consonant cannot wait across a symbol
+            ("kore.k", Pending),
+            ("korez", Pending),
         ] {
             assert_eq!(romaji_ending(input), expected, "input={:?}", input);
             assert_eq!(
@@ -913,10 +1023,25 @@ mod tests {
         }
     }
 
-    // Every symbol rule (SKK's z rules and SKKFEP's circled numbers), written out
-    // here rather than read from SYMBOL_RULES so that a changed rule is caught.
-    const EXPECTED_SYMBOL_RULES: [(&str, &str); 30] = [
-        ("z,", "‥"),
+    // Every symbol rule, written out here rather than read from SYMBOL_RULES so
+    // that a changed rule is caught.
+    const EXPECTED_SYMBOL_RULES: [(&str, &str); 42] = [
+        ("...", "…"),
+        ("..", "‥"),
+        (".", "。"),
+        (",", "、"),
+        ("?", "？"),
+        ("!", "！"),
+        (":", "："),
+        (";", "；"),
+        ("[", "「"),
+        ("]", "」"),
+        ("(", "("),
+        (")", ")"),
+        ("{", "{"),
+        ("}", "}"),
+        ("*", "*"),
+        ("z,", "・"),
         ("z.", "…"),
         ("z-", "〜"),
         ("z[", "『"),
@@ -928,14 +1053,11 @@ mod tests {
         ("z@", "◎"),
         ("z:", "゜"),
         ("zn", "ー"),
-        ("z/", "・"),
         ("z(", "（"),
         ("z)", "）"),
         ("z{", "【"),
         ("z}", "】"),
         ("z*", "※"),
-        ("[", "「"),
-        ("]", "」"),
         ("c1", "①"),
         ("c2", "②"),
         ("c3", "③"),
@@ -949,60 +1071,76 @@ mod tests {
     ];
 
     #[test]
-    fn symbol_rule_output_gives_every_rule() {
-        for (input, expected) in EXPECTED_SYMBOL_RULES {
-            assert_eq!(
-                symbol_rule_output(input),
-                Some(expected),
-                "input={:?}",
-                input
-            );
-        }
+    fn every_symbol_rule_converts_alone_repeated_and_inside_kana() {
         assert_eq!(SYMBOL_RULES.len(), EXPECTED_SYMBOL_RULES.len());
+        for (input, symbol) in EXPECTED_SYMBOL_RULES {
+            assert_eq!(convert(input), symbol, "input={:?}", input);
+            assert_eq!(symbols_only(input).as_deref(), Some(symbol), "{:?}", input);
+            // The romaji table itself is untouched.
+            assert!(!RomajiConverter::new().rule_map.contains_key(input));
+            // The dots run together when repeated (`..` twice is `...` and `.`).
+            if !input.starts_with('.') {
+                assert_eq!(convert(&input.repeat(2)), symbol.repeat(2), "{:?}", input);
+            }
+            let inside = format!("so{}ka", input);
+            assert_eq!(convert(&inside), format!("そ{}か", symbol), "{:?}", inside);
+            assert!(is_strictly_convertible(&inside), "{:?}", inside);
+            assert_eq!(symbols_only(&inside), None, "{:?}", inside);
+        }
     }
 
     #[test]
-    fn symbol_rules_are_not_romaji_rules() {
-        // The romaji conversion is untouched: the rules apply only to a whole
-        // input, never inside one, and never to the converter.
-        for (input, _) in EXPECTED_SYMBOL_RULES {
-            assert!(
-                !RomajiConverter::new().rule_map.contains_key(input),
-                "input={:?}",
-                input
-            );
-        }
+    fn symbols_join_the_kana_around_them() {
         for (input, expected) in [
-            ("z.", "z."),
-            ("sorez.", "それz."),
-            ("ac1", "あc1"),
-            ("zk", "zk"),
+            ("desu.", "です。"),
+            ("matte...", "まって…"),
+            ("....", "…。"),
+            ("soudesuz.z.", "そうです……"),
+            ("jonz,sumisu", "じょん・すみす"),
+            ("[ka]", "「か」"),
+            ("soudesu(warai)", "そうです(わらい)"),
+            ("soudesuz(waraiz)", "そうです（わらい）"),
+            ("hon.", "ほん。"), // a trailing n before a symbol
+            ("honz.", "ほん…"),
+            ("n'.", "ん。"),
+            ("sec1", "せ①"),
+            ("i.e.", "い。え。"),
         ] {
             assert_eq!(convert(input), expected, "input={:?}", input);
-        }
-        assert!(!is_strictly_convertible("z."));
-        assert!(!is_strictly_convertible("c1"));
-    }
-
-    #[test]
-    fn symbol_rule_output_needs_exactly_one_lowercase_rule() {
-        for input in [
-            "Z.", "zK", "C1", "sorez.", "xz.", "z.a", "z", "c", "-", "", "[[", "[]", "[a", "a]",
-            "[Kagi]",
-        ] {
-            assert_eq!(symbol_rule_output(input), None, "input={:?}", input);
+            assert!(is_strictly_convertible(input), "input={:?}", input);
         }
     }
 
     #[test]
-    fn excluded_symbol_rules_are_not_rules() {
-        // The author's ruling: z; (the default hint key), zL (an uppercase letter
-        // decides the conversion type), z + Space and z1 to z0 are left out.
-        for input in [
-            "z;", "zL", "z ", "z1", "z2", "z3", "z4", "z5", "z6", "z7", "z8", "z9", "z0",
+    fn symbols_stay_as_typed_when_the_input_does_not_all_convert() {
+        for (input, expected) in [
+            ("mr.", "mr."),
+            ("3.14", "3.14"),
+            ("e.g.", "え.g."),
+            ("k.", "k."),
+            ("zz.", "っz."), // no sokuon before a symbol: `z` + `z.`
+            ("xz.", "xz."),
+            ("z/", "z/"), // `/` is the separator
+            ("z;", "z;"),
         ] {
-            assert_eq!(symbol_rule_output(input), None, "input={:?}", input);
+            assert_eq!(convert(input), expected, "input={:?}", input);
+            assert!(!is_strictly_convertible(input), "input={:?}", input);
+            assert_eq!(symbols_only(input), None, "input={:?}", input);
         }
+    }
+
+    #[test]
+    fn symbol_rules_are_lowercase_only_and_leave_some_keys_out() {
+        // zL (an uppercase letter decides the conversion type), z + Space and z1
+        // to z0 are left out, as are the uppercase spellings.
+        for input in [
+            "Z.", "zK", "C1", "z", "c", "-", "", "zL", "z ", "z1", "z2", "z3", "z4", "z5", "z6",
+            "z7", "z8", "z9", "z0",
+        ] {
+            assert_eq!(symbols_only(input), None, "input={:?}", input);
+        }
+        assert_eq!(convert("Z."), "z.");
+        assert_eq!(convert("C1"), "c1");
     }
 
     #[test]

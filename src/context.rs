@@ -24,7 +24,7 @@ use crate::fuzzy::{fuzzy_filter_roman, FuzzySearchConfig};
 use crate::hint;
 use crate::kana_romaji::kana_to_hepburn;
 use crate::key_options::DEFAULT_SELECTION_KEYS;
-use crate::romaji::{romaji_to_kana, symbol_rule_output};
+use crate::romaji::{romaji_to_kana, stem_and_okuri_to_kana, symbols_only};
 use crate::roman_index;
 use crate::symspell;
 
@@ -532,7 +532,7 @@ pub struct SekkaContext {
     /// applies from the next Ctrl-J.
     hint_key: Option<char>,
     /// The sticky shift key, or `None` when sticky shift is off. Only the symbol
-    /// rules read it (`starts_symbol_rule`).
+    /// rules read it (`buffers_symbol`).
     sticky_key: Option<char>,
     /// The keys that pick a candidate on the shown page of the candidate window
     /// (M013), in label order. Their number is the page size. Never empty.
@@ -795,7 +795,7 @@ impl SekkaContext {
     }
 
     /// Sets the sticky shift key (`None` when sticky shift is off), which the
-    /// symbol rules leave alone (`starts_symbol_rule`)
+    /// symbol rules leave alone (`buffers_symbol`)
     ///
     /// Also applies to every word-registration step in progress.
     pub fn set_sticky_key(&mut self, key: Option<char>) {
@@ -995,24 +995,13 @@ impl SekkaContext {
         true
     }
 
-    /// Whether `ch` is buffered to start a symbol rule (`z(`, `z/` and so on)
+    /// Whether the symbol `ch` is buffered like a romaji character
     ///
-    /// True only in the Input state with no staged candidate, when the romaji
-    /// typed so far (a held `/` at its head aside, as Ctrl-J drops it) is exactly
-    /// a lowercase `z` and `ch` is neither the hint key in effect nor the sticky
-    /// shift key. The frontend asks this only for the
-    /// symbols that are not romaji characters (`(` `)` `{` `}` `*` `/`); for
-    /// anything else they keep their existing handling. Asking changes nothing.
-    pub fn starts_symbol_rule(&self, ch: char) -> bool {
-        self.state == ConversionState::Input
-            && self.last_commit.is_none()
-            && self
-                .romaji_buffer
-                .strip_prefix('/')
-                .unwrap_or(&self.romaji_buffer)
-                == "z"
-            && self.hint_key != Some(ch)
-            && self.sticky_key != Some(ch)
+    /// False only when `ch` is the hint key in effect or the sticky shift key,
+    /// which keep their own handling. The frontend asks this only for the symbols
+    /// that are not romaji characters (`(` `)` `{` `}` `*`).
+    pub fn buffers_symbol(&self, ch: char) -> bool {
+        self.hint_key != Some(ch) && self.sticky_key != Some(ch)
     }
 
     /// Commits whatever this key event commits and appends `ch` to it (D-158)
@@ -2733,7 +2722,7 @@ impl SekkaContext {
     /// uppercase, branch 2) and `HiraganaConvertible` (all lowercase, branch 5) run the
     /// existing body unmodified (consult the dictionary in every mode and build the
     /// hiragana, katakana and alphabet candidates in upstream's order, D-07) (D-24).
-    /// `Symbol` (symbols and anything else, branch 6) is delegated to
+    /// `Symbol` (anything the romaji table cannot convert, branch 6) is delegated to
     /// `build_symbol_candidates`.
     ///
     /// The second element of the returned tuple is the typed reading for
@@ -2757,13 +2746,12 @@ impl SekkaContext {
         if romaji.contains(AFFIX_MARKER) {
             return (self.build_affix_candidates(romaji), TypedReading::default());
         }
-        // Symbol rules: they apply only here, to a whole input that is exactly one
-        // rule (`z.`, `c1`, ...), never inside a longer input. The symbol comes
-        // first, before any shape classification would sort or fuzzy-match it
-        // among other words. No registration reading is offered.
-        if let Some(symbol) = symbol_rule_output(romaji) {
+        // Symbols alone (`.`, `z.z.`, `c1`): the symbols come first, before any
+        // shape classification would sort or fuzzy-match them among other words.
+        // No registration reading is offered.
+        if let Some(symbols) = symbols_only(romaji) {
             return (
-                self.build_symbol_rule_candidates(romaji, symbol),
+                self.build_symbols_only_candidates(romaji, &symbols),
                 TypedReading::default(),
             );
         }
@@ -2772,12 +2760,9 @@ impl SekkaContext {
                 let request = analyze_input(romaji);
                 let (stem_romaji, okuri_romaji) = split_okuri(romaji, request.okuri_position);
 
-                let stem_kana = romaji_to_kana(&stem_romaji);
-                let okuri_kana = if okuri_romaji.is_empty() {
-                    String::new()
-                } else {
-                    romaji_to_kana(&okuri_romaji)
-                };
+                // Converted from the input as typed: a symbol rule is lowercase only.
+                let (stem_kana, okuri_kana) =
+                    stem_and_okuri_to_kana(romaji, request.okuri_position.unwrap_or(romaji.len()));
                 let full_kana = format!("{}{}", stem_kana, okuri_kana);
                 let reading = if okuri_romaji.is_empty() {
                     TypedReading::plain(full_kana.clone())
@@ -2983,21 +2968,21 @@ impl SekkaContext {
         list
     }
 
-    /// Candidate building for input that is exactly one symbol rule (romaji.rs
-    /// `SYMBOL_RULES`, such as `z.` -> `…` or `c1` -> `①`)
+    /// Candidate building for input made of symbol rules only (romaji.rs
+    /// `SYMBOL_RULES`, such as `.` -> `。`, `z.z.` -> `……` or `c1` -> `①`)
     ///
-    /// The symbol comes first, as a hiragana candidate (it is what the romaji
-    /// converts to, so Ctrl-U finds it), then the exact-match dictionary entries
-    /// for the symbol as a reading (no fuzzy search, so no other word can come
-    /// before or between them; an entry equal to the symbol is dropped), then the
-    /// full-width and half-width alphabet candidates. The list is not sorted, so
-    /// learning never moves the symbol from the head.
-    fn build_symbol_rule_candidates(&self, romaji: &str, symbol: &str) -> Vec<Candidate> {
-        let mut list = vec![hiragana_candidate(symbol)];
+    /// The symbols are kana, so they come first as the hiragana candidate (Ctrl-U
+    /// finds it), then the exact-match dictionary entries for them as a reading
+    /// (`「` has 『 and others, `。` has none; an entry equal to the symbols is
+    /// dropped), then the full-width and half-width alphabet candidates. There is
+    /// no fuzzy search, as words with a similar reading mean nothing here. The
+    /// list is not sorted, so learning never moves the symbols from the head.
+    fn build_symbols_only_candidates(&self, romaji: &str, symbols: &str) -> Vec<Candidate> {
+        let mut list = vec![hiragana_candidate(symbols)];
         list.extend(
-            self.lookup_dictionary_exact(symbol)
+            self.lookup_dictionary_exact(symbols)
                 .into_iter()
-                .filter(|c| c.display != symbol),
+                .filter(|c| c.display != symbols && !has_unfilled_marker(c)),
         );
         list.push(alphabet_zenkaku_candidate(romaji));
         list.push(alphabet_hankaku_candidate(romaji));
@@ -3518,7 +3503,8 @@ mod tests {
         for (input, symbol) in [
             ("z.", "…"),
             ("zk", "↑"),
-            ("z/", "・"),
+            ("z,", "・"),
+            (".", "。"),
             ("c1", "①"),
             ("c0", "⑩"),
         ] {
@@ -3554,21 +3540,68 @@ mod tests {
     }
 
     #[test]
-    fn a_symbol_rule_inside_a_longer_input_is_not_converted() {
-        // The rules apply only to a whole input: anything before or after a rule
-        // leaves the input exactly as on master (no symbol among the candidates).
-        for input in ["sorez.", "xz.", "ac1", "z.a"] {
+    fn symbols_convert_with_the_kana_around_them() {
+        for (input, expected) in [
+            ("desu.", ["です。", "デス。", "ｄｅｓｕ．", "desu."]),
+            ("[ka]", ["「か」", "「カ」", "［ｋａ］", "[ka]"]),
+        ] {
+            let mut ctx = SekkaContext::new();
+            assert_eq!(symbol_rule_candidates(&mut ctx, input), expected);
+        }
+        let mut ctx = SekkaContext::new();
+        assert_eq!(
+            symbol_rule_candidates(&mut ctx, "z.z."),
+            ["……", "ｚ．ｚ．", "z.z."]
+        );
+    }
+
+    #[test]
+    fn a_symbol_after_okurigana_follows_the_word() {
+        let mut dict = MockDictionary::new();
+        dict.add_entry("かk", "書");
+        let dict = Arc::new(dict);
+        for (input, expected) in [
+            ("KaKu.", "書く。"),
+            ("kaKu.", "書く。"),
+            ("KaKuz.", "書く…"),
+            ("KaKu)", "書く)"),
+            ("KaKuz)", "書く）"),
+        ] {
+            let mut ctx = SekkaContext::new();
+            ctx.add_dictionary(dict.clone());
+            assert_eq!(commit_then_reselect(&mut ctx, input), expected, "{}", input);
+        }
+    }
+
+    #[test]
+    fn an_uppercase_letter_never_starts_a_symbol_rule() {
+        for input in ["Z.", "C1", "KaZ."] {
             let mut ctx = SekkaContext::new();
             let displays = symbol_rule_candidates(&mut ctx, input);
-            for (_, symbol) in crate::romaji::SYMBOL_RULES {
-                assert!(
-                    !displays.iter().any(|d| d.contains(symbol)),
-                    "input={:?}: {:?}",
-                    input,
-                    displays
-                );
-            }
+            assert!(
+                !displays.iter().any(|d| d.contains(['…', '①'])),
+                "{:?}: {:?}",
+                input,
+                displays
+            );
         }
+    }
+
+    #[test]
+    fn a_symbol_stays_as_typed_when_the_rest_does_not_convert() {
+        for (input, expected) in [(".NET", ".ねt"), ("OK!", "おk!")] {
+            let mut ctx = SekkaContext::new();
+            assert_eq!(commit_then_reselect(&mut ctx, input), expected);
+        }
+    }
+
+    #[test]
+    fn an_abbreviation_with_a_period_is_still_found() {
+        let mut dict = MockDictionary::new();
+        dict.add_entry("mr.", "ミスター");
+        let mut ctx = SekkaContext::new();
+        ctx.add_dictionary(Arc::new(dict));
+        assert_eq!(commit_then_reselect(&mut ctx, "Mr."), "ミスター");
     }
 
     #[test]
@@ -3622,41 +3655,16 @@ mod tests {
     }
 
     #[test]
-    fn starts_symbol_rule_only_right_after_a_lone_lowercase_z() {
+    fn a_symbol_is_buffered_unless_it_is_the_hint_or_the_sticky_key() {
         let mut ctx = SekkaContext::new();
-        assert!(!ctx.starts_symbol_rule('('), "nothing typed");
-        ctx.process_key('z', false);
-        assert!(ctx.starts_symbol_rule('('));
-        assert!(ctx.starts_symbol_rule('/'));
-
+        assert!(ctx.buffers_symbol('('));
         ctx.set_hint_key(Some('('));
-        assert!(
-            !ctx.starts_symbol_rule('('),
-            "the hint key keeps its handling"
-        );
-        assert!(ctx.starts_symbol_rule(')'));
+        assert!(!ctx.buffers_symbol('('));
+        assert!(ctx.buffers_symbol(')'));
         ctx.set_hint_key(None);
         ctx.set_sticky_key(Some('*'));
-        assert!(!ctx.starts_symbol_rule('*'), "the sticky shift key too");
-        ctx.set_sticky_key(None);
-
-        assert!(ctx.process_key('\0', true));
-        assert!(!ctx.starts_symbol_rule('('), "a staged candidate");
-
-        // After a held `/` the romaji after it counts (`ka/z(`).
-        let mut held = SekkaContext::new();
-        held.process_key('k', false);
-        assert!(held.commit_and_hold_slash());
-        held.process_key('z', false);
-        assert!(held.starts_symbol_rule('('));
-
-        for typed in ["Z", "xz", "zz", "z/z"] {
-            let mut ctx = SekkaContext::new();
-            for ch in typed.chars() {
-                ctx.process_key(ch, false);
-            }
-            assert!(!ctx.starts_symbol_rule('('), "typed={:?}", typed);
-        }
+        assert!(!ctx.buffers_symbol('*'));
+        assert!(ctx.buffers_symbol('('));
     }
 
     // === State transition tests ===
@@ -5573,12 +5581,9 @@ mod tests {
     // === The symbol branch (branch 6, D-22 to D-25) ===
 
     #[test]
-    fn the_dot_symbol_becomes_the_dictionary_symbol_candidate_list_on_ctrl_j() {
-        // Tracer: typing 「.」 and pressing Ctrl-J looks up the dictionary key 「.」 and
-        // yields the same 6 candidates in the same order as upstream
-        // emacs/sekka-tests.el:686, walking the whole path end to end - key acceptance
-        // (is_romaji_char) -> the dispatcher (classify_input_shape) -> exact-match
-        // dictionary lookup (build_symbol_candidates/lookup_dictionary_exact).
+    fn the_dot_is_the_kana_kuten_whatever_the_dictionary_has_for_the_key() {
+        // `.` is the kana 「。」 as `ka` is か, so the entries the dictionary has under
+        // the key `.` are not looked up: they have rules of their own (`z,` `z.`).
         let mut ctx = SekkaContext::new();
         let mut dict = MockDictionary::new();
         dict.add_entry(".", "．");
@@ -5588,18 +5593,18 @@ mod tests {
         ctx.add_dictionary(Arc::new(dict));
 
         let committed = commit_then_reselect(&mut ctx, ".");
-        assert_eq!(committed, "．");
+        assert_eq!(committed, "。");
 
         let displays: Vec<&str> = ctx
             .get_candidates()
             .iter()
             .map(|c| c.display.as_str())
             .collect();
-        assert_eq!(displays, vec!["．", "・", "。", "…", "．", "."]);
+        assert_eq!(displays, vec!["。", "．", "."]);
     }
 
     #[test]
-    fn the_comma_symbol_becomes_the_dictionary_symbol_candidate_list_on_ctrl_j() {
+    fn the_comma_is_the_kana_touten_whatever_the_dictionary_has_for_the_key() {
         let mut ctx = SekkaContext::new();
         let mut dict = MockDictionary::new();
         dict.add_entry(",", "，");
@@ -5607,34 +5612,32 @@ mod tests {
         ctx.add_dictionary(Arc::new(dict));
 
         let committed = commit_then_reselect(&mut ctx, ",");
-        assert_eq!(committed, "，");
+        assert_eq!(committed, "、");
 
         let displays: Vec<&str> = ctx
             .get_candidates()
             .iter()
             .map(|c| c.display.as_str())
             .collect();
-        assert_eq!(displays, vec!["，", "、", "，", ","]);
+        assert_eq!(displays, vec!["、", "，", ","]);
     }
 
     #[test]
     fn a_mixed_buffer_produces_no_hiragana_candidate_and_falls_to_the_symbol_branch() {
-        // D-26: "nihongodesu." makes is_strictly_convertible return false, so it falls to
-        // branch 6 (symbols); the exact-match lookup misses and only the full-width and
-        // half-width alphabet candidates remain. No hiragana candidate 「にほんごです.」 is
-        // produced (nothing is registered in the dictionary, so this can be verified even
-        // though the key itself does not exist).
+        // D-26: one character the romaji table cannot convert (`3`) sends the input to
+        // branch 6; the exact-match lookup misses and only the full-width and
+        // half-width alphabet candidates remain.
         let mut ctx = SekkaContext::new();
 
-        let committed = commit_then_reselect(&mut ctx, "nihongodesu.");
-        assert_eq!(committed, "ｎｉｈｏｎｇｏｄｅｓｕ．");
+        let committed = commit_then_reselect(&mut ctx, "ka.3");
+        assert_eq!(committed, "ｋａ．３");
 
         let displays: Vec<&str> = ctx
             .get_candidates()
             .iter()
             .map(|c| c.display.as_str())
             .collect();
-        assert_eq!(displays, vec!["ｎｉｈｏｎｇｏｄｅｓｕ．", "nihongodesu."]);
+        assert_eq!(displays, vec!["ｋａ．３", "ka.3"]);
     }
 
     #[test]
@@ -5644,14 +5647,14 @@ mod tests {
         // dictionary, its value does not creep into the candidates.
         let mut ctx = SekkaContext::new();
         let mut dict = MockDictionary::new();
-        dict.add_entry(".", "．");
-        dict.add_entry(".", "・");
-        dict.add_entry(".", "。");
-        dict.add_entry(".", "…");
+        dict.add_entry("@", "．");
+        dict.add_entry("@", "・");
+        dict.add_entry("@", "。");
+        dict.add_entry("@", "…");
         dict.add_entry("!", "。"); // another key that could fuzzy-match
         ctx.add_dictionary(Arc::new(dict));
 
-        commit_then_reselect(&mut ctx, ".");
+        commit_then_reselect(&mut ctx, "@");
 
         let displays: Vec<&str> = ctx
             .get_candidates()
@@ -5660,8 +5663,8 @@ mod tests {
             .collect();
         assert_eq!(
             displays,
-            vec!["．", "・", "。", "…", "．", "."],
-            "there should be exactly 6: the 4 exact matches of the key . plus the 2 alphabet candidates: {:?}",
+            vec!["．", "・", "。", "…", "＠", "@"],
+            "there should be exactly 6: the 4 exact matches of the key @ plus the 2 alphabet candidates: {:?}",
             displays
         );
     }
@@ -6586,18 +6589,18 @@ mod tests {
     // === Learning wiring (D-32 to D-39; the tracer of Task 1) ===
 
     #[test]
-    fn committing_the_dot_symbol_puts_it_first_next_time() {
-        // Tracer: typing 「.」 then Ctrl-J -> reselecting and confirming 「。」 -> committing on
-        // the next key -> that word being recorded into the user dictionary -> typing 「.」 +
+    fn committing_a_symbol_puts_it_first_next_time() {
+        // Tracer: typing 「@」 then Ctrl-J -> reselecting and confirming 「。」 -> committing on
+        // the next key -> that word being recorded into the user dictionary -> typing 「@」 +
         // Ctrl-J again in the same session putting 「。」 first. It walks this single path
         // through all four layers: Candidate -> the Dictionary trait -> UserDict ->
         // SekkaContext (the recording point of D-34, the stable reordering of D-39, and the
         // provenance decision of D-32/D-33).
         let mut master = MockDictionary::new();
-        master.add_entry(".", "．");
-        master.add_entry(".", "・");
-        master.add_entry(".", "。");
-        master.add_entry(".", "…");
+        master.add_entry("@", "．");
+        master.add_entry("@", "・");
+        master.add_entry("@", "。");
+        master.add_entry("@", "…");
 
         let tmp = tempfile::tempdir().expect("failed to create a temporary directory");
         let user_dict = UserDict::open(tmp.path().join("user_dict"))
@@ -6609,9 +6612,9 @@ mod tests {
         // An order that fails unless the reordering of D-39 works: master first, user dictionary second.
         ctx.set_dictionaries(vec![Arc::new(master), user_dict.clone()]);
 
-        // First round: commit ".", enter reselection and call next_candidate twice to select
+        // First round: commit "@", enter reselection and call next_candidate twice to select
         // 「。」 (the third entry of the candidate list).
-        let committed = commit_then_reselect(&mut ctx, ".");
+        let committed = commit_then_reselect(&mut ctx, "@");
         assert_eq!(committed, "．");
         assert_eq!(ctx.state(), ConversionState::Selecting);
 
@@ -6629,11 +6632,11 @@ mod tests {
         assert!(ctx.flush_last_commit());
         assert_eq!(ctx.poll_output(), Some("。".to_string()));
 
-        // Second round: "." + Ctrl-J again on the same context -> enter reselection and
+        // Second round: "@" + Ctrl-J again on the same context -> enter reselection and
         // confirm that the head of the display list from get_candidates() is 「。」
         // (convert_and_stage empties self.candidates right after staging, so seeing the
         // candidate list requires going as far as reselection, i.e. the second Ctrl-J).
-        let recommitted = commit_then_reselect(&mut ctx, ".");
+        let recommitted = commit_then_reselect(&mut ctx, "@");
         assert_eq!(
             recommitted, "。",
             "the learned word should be staged in the preedit as the first candidate"
@@ -6651,13 +6654,13 @@ mod tests {
             displays
         );
 
-        // UserDict::lookup(".") returns 「。」 with a last_selected of at least 1.
-        let entries = user_dict.lookup(".").expect("lookup failed");
+        // UserDict::lookup("@") returns 「。」 with a last_selected of at least 1.
+        let entries = user_dict.lookup("@").expect("lookup failed");
         assert!(
             entries
                 .iter()
                 .any(|e| e.word == "。" && e.last_selected >= 1),
-            "UserDict::lookup(\".\") should contain 「。」 with a last_selected of at least 1: {:?}",
+            "UserDict::lookup(\"@\") should contain 「。」 with a last_selected of at least 1: {:?}",
             entries
         );
     }
@@ -6777,8 +6780,8 @@ mod tests {
         // merge_candidate) rather than by sort_candidates. It also shows that learning does
         // not change the number or the contents (the set) of the candidates.
         let mut master = MockDictionary::new();
-        master.add_entry(",", "，");
-        master.add_entry(",", "、");
+        master.add_entry("@", "，");
+        master.add_entry("@", "、");
 
         let tmp = tempfile::tempdir().expect("failed to create a temporary directory");
         let user_dict = Arc::new(
@@ -6789,7 +6792,7 @@ mod tests {
         let mut ctx = SekkaContext::new();
         ctx.set_dictionaries(vec![Arc::new(master), user_dict.clone()]);
 
-        let committed = commit_then_reselect(&mut ctx, ",");
+        let committed = commit_then_reselect(&mut ctx, "@");
         assert_eq!(committed, "，");
         let before: Vec<String> = ctx
             .get_candidates()
@@ -6806,7 +6809,7 @@ mod tests {
         assert!(ctx.flush_last_commit());
         ctx.poll_output();
 
-        let recommitted = commit_then_reselect(&mut ctx, ",");
+        let recommitted = commit_then_reselect(&mut ctx, "@");
         assert_eq!(recommitted, "、", "the learned word should come first");
         let after: Vec<String> = ctx
             .get_candidates()
@@ -7260,15 +7263,15 @@ mod tests {
         // stays as passed (a stable sort). Both are observed at once in the candidate display
         // list of branch 6.
         let mut master1 = MockDictionary::new();
-        master1.add_entry("!", "one");
+        master1.add_entry("@", "one");
         let mut master2 = MockDictionary::new();
-        master2.add_entry("!", "two");
+        master2.add_entry("@", "two");
 
         let tmp = tempfile::tempdir().expect("failed to create a temporary directory");
         let user_dict = UserDict::open(tmp.path().join("user_dict"))
             .expect("failed to open the user dictionary");
         user_dict
-            .record_selection("!", "user_word")
+            .record_selection("@", "user_word")
             .expect("failed to record the selection");
 
         let mut ctx = SekkaContext::new();
@@ -7278,7 +7281,7 @@ mod tests {
             Arc::new(master2),
         ]);
 
-        let committed = commit_then_reselect(&mut ctx, "!");
+        let committed = commit_then_reselect(&mut ctx, "@");
         assert_eq!(
             committed, "user_word",
             "the ReadWrite dictionary should have been reordered to the front (D-39)"

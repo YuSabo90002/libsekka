@@ -129,10 +129,11 @@ pub enum InputShape {
     /// `0-9`/`a-z`/`A-Z`/`@`/`;`/`-` (two or more; upstream branch 4, D-21).
     /// This is what `#`-substitution dictionary lookup applies to.
     NumberPrefixed,
-    /// No uppercase, every character is convertible through the romaji table
+    /// No uppercase, every character is convertible through the romaji table or
+    /// the symbol rules, such as `desu.`
     /// (upstream branch 5; uses the existing `HiraganaOnly` path as it is).
     HiraganaConvertible,
-    /// Anything else (contains a symbol, or romaji conversion failed; upstream
+    /// Anything else (romaji conversion failed, such as `3.14` or `a@b`; upstream
     /// branch 6).
     Symbol,
 }
@@ -266,7 +267,7 @@ mod tests {
             );
         }
         // HiraganaConvertible (branch 5): no uppercase, every character convertible through the romaji table.
-        for input in ["kanji", ""] {
+        for input in ["kanji", "", ".", ",", "nihongodesu.", "z.z."] {
             assert_eq!(
                 classify_input_shape(input),
                 InputShape::HiraganaConvertible,
@@ -293,7 +294,7 @@ mod tests {
             );
         }
         // Symbol (branch 6): anything else.
-        for input in [".", ",", "nihongodesu."] {
+        for input in ["@", "3.14", "2023.", "e.g.", "kak."] {
             assert_eq!(
                 classify_input_shape(input),
                 InputShape::Symbol,

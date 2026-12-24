@@ -25,7 +25,7 @@ conversion happens, so there is no mode-switching key.
 | `2023` | digits only -> exactly 4 candidates | ２０２３ / 2023 / 二〇二三 / 二千二十三 |
 | `2023nen` | leading digits -> words with a number | ２０２３年 / 2023年 / 二千二十三年 / … |
 | `Dai3kai` | with an uppercase letter, digits may stand anywhere | 第３回 / 第3回 / 第三回 / … |
-| `.` | symbol -> the dictionary's symbol candidates | ． / ・ / 。 / … |
+| `desu.` | symbols work like romaji | です。 |
 
 Candidate search has four stages, following upstream:
 

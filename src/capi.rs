@@ -76,14 +76,13 @@ const AFFIX_MARKER_KEYSYM: u32 = 0x3E;
 /// during input and only interprets them at conversion time, as a phrase-search
 /// marker (`=`) or okurigana markers (`` ` ``/`+`). Sekka does not accept them as
 /// romaji characters: buffering them would leave Ctrl-J's behavior undefined, and
-/// would not rescue other printable symbols such as `(` either (rejected for
+/// would not rescue other printable symbols such as `+` either (rejected for
 /// D-158). Since D-158 (Phase 9), printable keys outside `is_romaji_char`
 /// (including whitespace) are instead appended to the commit string by
 /// `dispatch_input`. Digits are accepted together with upstream's number
 /// conversion branch (D-21, `InputShape::NumberOnly` / `NumberPrefixed`). Every
-/// other symbol and whitespace is a non-character key, except that the symbol
-/// rules buffer `(` `)` `{` `}` `*` `/` right after a lone `z`
-/// (`is_symbol_rule_key`).
+/// other symbol and whitespace is a non-character key, except that `(` `)` `{`
+/// `}` `*` are buffered for the symbol rules (`is_symbol_rule_key`).
 fn is_romaji_char(keysym: u32) -> bool {
     matches!(
         keysym,
@@ -103,15 +102,14 @@ fn is_romaji_char(keysym: u32) -> bool {
     ) || keysym == b'-' as u32
 }
 
-/// Decides whether a key is one of the symbols that the symbol rules (romaji.rs
-/// `SYMBOL_RULES`) need in the buffer after a `z`: `(` `)` `{` `}` `*` `/`
+/// Decides whether a key is one of the symbols that only the symbol rules
+/// (romaji.rs `SYMBOL_RULES`) bring into the buffer: `(` `)` `{` `}` `*`
 ///
-/// None of them is a romaji character. They are buffered only when the romaji
-/// typed so far is exactly `z`, a held `/` aside
-/// (`SekkaContext::starts_symbol_rule`); anywhere
-/// else they keep D-158 and, for `/`, the slash separator of D-220.
+/// They are buffered like romaji characters, so that `soudesu(` and `z(` can be
+/// converted, unless the key is the hint key or the sticky shift key
+/// (`SekkaContext::buffers_symbol`); then it keeps D-158.
 fn is_symbol_rule_key(keysym: u32) -> bool {
-    matches!(keysym, 0x28 | 0x29 | 0x7B | 0x7D | 0x2A | 0x2F)
+    matches!(keysym, 0x28 | 0x29 | 0x7B | 0x7D | 0x2A)
 }
 
 /// Decides whether a keysym is a printable ASCII character (D-158)
@@ -416,11 +414,9 @@ fn kind_key_kinds(keysym: u32) -> Option<&'static [CandidateKind]> {
 /// `affix_marker` is false only for the inner step of word registration
 /// (`handle_registration_key`), where `>` keeps its D-158/D-177 handling.
 ///
-/// Symbol rules: `(` `)` `{` `}` `*` `/` without Ctrl/Alt/Super are buffered when
-/// the romaji typed so far is exactly `z` (after a held `/` too) and the key is neither the hint key in
-/// effect nor the sticky shift key, so that `z(` and the like can be converted
-/// with Ctrl-J. Judged after the D-12 flush and before the D-220 slash
-/// separator; in every other case these keys keep D-158 and D-220.
+/// Symbol rules: `(` `)` `{` `}` `*` without Ctrl/Alt/Super are buffered like
+/// romaji characters unless the key is the hint key in effect or the sticky
+/// shift key, which keep their handling. `/` is always the D-220 separator.
 fn dispatch_input(
     ctx: &mut SekkaContext,
     forward_key: &mut bool,
@@ -491,14 +487,6 @@ fn dispatch_input(
     // key event and only here).
     let flushed = ctx.flush_last_commit();
 
-    // Symbol rules: right after a lone `z`, `(` `)` `{` `}` `*` `/` are buffered
-    // like romaji characters (`z(` + Ctrl-J -> `（`); see `starts_symbol_rule`.
-    if !ctrl && !other && is_symbol_rule_key(keysym) && ctx.starts_symbol_rule(keysym as u8 as char)
-    {
-        ctx.process_key(keysym as u8 as char, false);
-        return 1;
-    }
-
     // D-220 (Phase 15): `/` with something in the romaji buffer commits the buffer as
     // it is (the left side is not converted) and holds the `/` at the head of the
     // buffer; with an empty buffer it falls through to D-158 below as before
@@ -517,7 +505,9 @@ fn dispatch_input(
         return 1;
     }
 
-    if !ctrl && !other && is_romaji_char(keysym) {
+    // Symbol rules: `(` `)` `{` `}` `*` are buffered like romaji characters.
+    let symbol = is_symbol_rule_key(keysym) && ctx.buffers_symbol(keysym as u8 as char);
+    if !ctrl && !other && (is_romaji_char(keysym) || symbol) {
         ctx.process_key(keysym as u8 as char, false);
         return 1;
     }
@@ -531,7 +521,7 @@ fn dispatch_input(
         return 1;
     }
 
-    // D-158: a printable ASCII key that is not `is_romaji_char` (space, `+`, `(`,
+    // D-158: a printable ASCII key that is not buffered above (space, `+`,
     // `=`, `` ` `` and so on) is appended to whatever this key event commits (the
     // romaji buffer, or the commit-display word the D-12 flush above already
     // produced) and goes out in a single CommitString; it is not forwarded. When
@@ -5045,12 +5035,12 @@ mod tests {
             // Select the next candidate (カ) first (a click; Ctrl-J moves by page since M013).
             sekka_context_select_candidate(ctx, 1);
 
-            let consumed = sekka_context_process_key_event(ctx, 0x28, 0, 0);
+            let consumed = sekka_context_process_key_event(ctx, 0x2B, 0, 0);
             assert_eq!(consumed, 1);
 
             let output = sekka_context_poll_output(ctx);
             assert!(!output.is_null());
-            assert_eq!(CStr::from_ptr(output).to_str().unwrap(), "カ(");
+            assert_eq!(CStr::from_ptr(output).to_str().unwrap(), "カ+");
             sekka_free_string(output);
 
             assert_eq!(sekka_context_take_forward_key(ctx), 0);
@@ -5251,19 +5241,19 @@ mod tests {
 
     #[test]
     fn a_printable_symbol_in_the_commit_display_state_is_appended_to_the_word() {
-        // D-158: a printable symbol other than Space (`(`) in the commit display
+        // D-158: a printable symbol other than Space (`+`) in the commit display
         // state is appended to the displayed word in a single commit, like
         // `a_space_in_the_commit_display_state_is_appended_to_the_word_and_not_forwarded`
-        // above but with `(` instead of Space.
+        // above but with `+` instead of Space.
         unsafe {
             let ctx = make_commit_display_state();
 
-            let consumed = sekka_context_process_key_event(ctx, 0x28, 0, 0);
+            let consumed = sekka_context_process_key_event(ctx, 0x2B, 0, 0);
             assert_eq!(consumed, 1);
 
             let output = sekka_context_poll_output(ctx);
             assert!(!output.is_null());
-            assert_eq!(CStr::from_ptr(output).to_str().unwrap(), "か(");
+            assert_eq!(CStr::from_ptr(output).to_str().unwrap(), "か+");
             sekka_free_string(output);
 
             // Confirm there is no double commit (the second poll is null).
@@ -5665,11 +5655,11 @@ mod tests {
                 DictEntry::new("。"),
                 DictEntry::new("…"),
             ];
-            let handles = context_with_real_dicts(&[(".", entries)]);
+            let handles = context_with_real_dicts(&[("@", entries)]);
             let ctx = handles.ctx;
 
-            // "." -> Ctrl-J enters the commit display state. Nothing is committed yet (revised D-08).
-            let consumed = sekka_context_process_key_event(ctx, b'.' as u32, 0, 0);
+            // "@" -> Ctrl-J enters the commit display state. Nothing is committed yet (revised D-08).
+            let consumed = sekka_context_process_key_event(ctx, b'@' as u32, 0, 0);
             assert_eq!(consumed, 1);
             let consumed = sekka_context_trigger(ctx);
             assert_eq!(consumed, 1);
@@ -5698,8 +5688,8 @@ mod tests {
             assert_eq!(CStr::from_ptr(output).to_str().unwrap(), "。");
             sekka_free_string(output);
 
-            // Then "." -> Ctrl-J again enters reselection and 「。」 is now first in the candidate list.
-            let consumed = sekka_context_process_key_event(ctx, b'.' as u32, 0, 0);
+            // Then "@" -> Ctrl-J again enters reselection and 「。」 is now first in the candidate list.
+            let consumed = sekka_context_process_key_event(ctx, b'@' as u32, 0, 0);
             assert_eq!(consumed, 1);
             let consumed = sekka_context_trigger(ctx);
             assert_eq!(consumed, 1);
@@ -5831,7 +5821,7 @@ mod tests {
     #[test]
     fn a_full_round_succeeds_even_without_a_writable_dictionary() {
         // The FFI-side check for D-35/D-37: even with no writable dictionary (UserDict)
-        // passed at all, the full round "." -> Ctrl-J -> reselection -> confirm does not
+        // passed at all, the full round "@" -> Ctrl-J -> reselection -> confirm does not
         // crash and 「。」 is committed. Being unable to record does not block input.
         unsafe {
             let entries = vec![
@@ -5840,10 +5830,10 @@ mod tests {
                 DictEntry::new("。"),
                 DictEntry::new("…"),
             ];
-            let handles = master_only_context(&[(".", entries)]);
+            let handles = master_only_context(&[("@", entries)]);
             let ctx = handles.ctx;
 
-            let consumed = sekka_context_process_key_event(ctx, b'.' as u32, 0, 0);
+            let consumed = sekka_context_process_key_event(ctx, b'@' as u32, 0, 0);
             assert_eq!(consumed, 1);
             let consumed = sekka_context_trigger(ctx);
             assert_eq!(consumed, 1);
@@ -5881,10 +5871,10 @@ mod tests {
                 DictEntry::new("候補3\u{0}"),
                 DictEntry::new("候補4"),
             ];
-            let handles = master_only_context(&[(".", entries)]);
+            let handles = master_only_context(&[("@", entries)]);
             let ctx = handles.ctx;
 
-            let consumed = sekka_context_process_key_event(ctx, b'.' as u32, 0, 0);
+            let consumed = sekka_context_process_key_event(ctx, b'@' as u32, 0, 0);
             assert_eq!(consumed, 1);
             let consumed = sekka_context_trigger(ctx);
             assert_eq!(consumed, 1);
@@ -6051,212 +6041,28 @@ mod tests {
     /// sequence never enters reselection, so a single Enter both commits 「.」 raw and
     /// forwards the newline.
     #[test]
-    fn measures_how_learning_changes_the_keystroke_count() {
-        // Real data from the built master dictionary (share/sekka/master-dict.db)
-        // (2026-09-22, the stdout of `cargo run --example inspect-dict -- . かんじ`
-        // transcribed as it is, keys in the order the real data stores them):
-        //   .      -> [{"word":"．"},{"word":"・"},{"word":"。"},{"word":"…","annotation":"..."}]
-        //   かんじ  -> [{"word":"漢字"},{"word":"幹事","annotation":"manager"},
-        //               {"word":"監事","annotation":"inspector"},{"word":"感じ"},
-        //               {"word":"寛治","annotation":"年号(1087-1094)"},
-        //               {"word":"莞爾","annotation":"にっこり。「-と笑う」"},
-        //               {"word":"完爾","annotation":"人名"},{"word":"完治","annotation":"かんち"},
-        //               {"word":"官寺","annotation":"⇔私寺"},{"word":"換字"},
-        //               {"word":"冠辞","annotation":"枕言葉"},{"word":"完児","annotation":"人名"}] (12 entries)
-        let dot_entries = || {
-            vec![
-                DictEntry::new("．"),
-                DictEntry::new("・"),
-                DictEntry::new("。"),
-                DictEntry::new("…").with_annotation("..."),
-            ]
-        };
-        let kanji_entries = || {
-            vec![
-                DictEntry::new("漢字"),
-                DictEntry::new("幹事").with_annotation("manager"),
-                DictEntry::new("監事").with_annotation("inspector"),
-                DictEntry::new("感じ"),
-                DictEntry::new("寛治").with_annotation("年号(1087-1094)"),
-                DictEntry::new("莞爾").with_annotation("にっこり。「-と笑う」"),
-                DictEntry::new("完爾").with_annotation("人名"),
-                DictEntry::new("完治").with_annotation("かんち"),
-                DictEntry::new("官寺").with_annotation("⇔私寺"),
-                DictEntry::new("換字"),
-                DictEntry::new("冠辞").with_annotation("枕言葉"),
-                DictEntry::new("完児").with_annotation("人名"),
-            ]
-        };
-
+    fn a_word_and_a_period_take_nine_keystrokes_without_learning() {
+        // The dictionary order for the key `.` (`．` first) no longer matters:
+        // `.` is the kana 「。」, so nothing has to be reselected or learned.
         const ENTER: u32 = 0xFF0D;
-
         unsafe {
-            // === Current: no kuten conversion, so 「漢字.」 with a half-width dot plus a newline ===
-            let mut count_gendai: u32 = 0;
-            let handles =
-                context_with_real_dicts(&[(".", dot_entries()), ("かんじ", kanji_entries())]);
+            let handles = context_with_real_dicts(&[
+                (".", vec![DictEntry::new("．"), DictEntry::new("。")]),
+                ("かんじ", vec![DictEntry::new("漢字")]),
+            ]);
             let ctx = handles.ctx;
-
-            type_word(ctx, "Kanji", &mut count_gendai);
-
-            let consumed = press_trigger_and_count(ctx, &mut count_gendai);
-            assert_eq!(consumed, 1, "Ctrl-J should stage 漢字");
-
-            let consumed = press_and_count(ctx, b'.' as u32, 0, &mut count_gendai);
-            assert_eq!(
-                consumed, 1,
-                "「.」 should flush the staged 漢字 and land in the buffer"
-            );
-            let word_output = take_output(ctx).expect("漢字 should be flushed");
-            assert_eq!(word_output, "漢字");
-
-            let consumed = press_and_count(ctx, ENTER, 0, &mut count_gendai);
-            assert_eq!(consumed, 1, "Enter should commit 「.」 raw (D-27/D-28)");
-            let dot_output = take_output(ctx).expect("「.」 should be committed raw");
-            assert_eq!(dot_output, ".");
-            assert_eq!(
-                sekka_context_take_forward_key(ctx),
-                1,
-                "in the current sequence this Enter should be forwarded to the application as a newline"
-            );
-
-            assert_eq!(
-                count_gendai, 8,
-                "current: 「Kanji」 (5 keys) + Ctrl-J(1) + .(1) + Enter(1) = 8 keystrokes"
-            );
-
-            sekka_free_dictionary(handles.master_dict);
-            sekka_free_dictionary(handles.user_dict);
-            sekka_context_free(ctx);
-
-            // === Before learning -> after learning: two rounds on the same context and the same dictionaries ===
-            // (the after-learning round depends on the state the before-learning round
-            // actually learned, so it cannot use an independent context. The current round
-            // above is an independent context unrelated to these two.)
-            let mut count_mae: u32 = 0;
-            let handles =
-                context_with_real_dicts(&[(".", dot_entries()), ("かんじ", kanji_entries())]);
-            let ctx = handles.ctx;
-
-            // --- Before learning: 「漢字。」 plus a newline with an empty user dictionary ---
-            type_word(ctx, "Kanji", &mut count_mae);
-
-            let consumed = press_trigger_and_count(ctx, &mut count_mae);
-            assert_eq!(consumed, 1, "Ctrl-J should stage 漢字");
-
-            let consumed = press_and_count(ctx, b'.' as u32, 0, &mut count_mae);
-            assert_eq!(
-                consumed, 1,
-                "「.」 should flush the staged 漢字 and land in the buffer"
-            );
-            let word_output = take_output(ctx).expect("漢字 should be flushed");
-            assert_eq!(word_output, "漢字");
-
-            let consumed = press_trigger_and_count(ctx, &mut count_mae);
-            assert_eq!(
-                consumed, 1,
-                "Ctrl-J should stage the candidates of 「.」 (before learning the first one is 「．」)"
-            );
-
-            let consumed = press_trigger_and_count(ctx, &mut count_mae);
-            assert_eq!(
-                consumed, 1,
-                "Ctrl-J should enter reselection (begin_reselect)"
-            );
-            assert_eq!(
-                sekka_context_get_candidate_index(ctx),
-                0,
-                "right after reselection starts the first candidate 「．」 (index=0) should be selected"
-            );
-
-            let consumed = press_and_count(ctx, b'd' as u32, 0, &mut count_mae);
-            assert_eq!(
-                consumed, 1,
-                "the third selection key `d` should commit 「。」 (index=2, M013)"
-            );
-            let dot_output = take_output(ctx).expect("「。」 should be committed");
-            assert_eq!(dot_output, "。");
-            assert_eq!(
-                sekka_context_take_forward_key(ctx),
-                0,
-                "a selection key should not be forwarded"
-            );
-
-            let consumed = press_and_count(ctx, ENTER, 0, &mut count_mae);
-            assert_eq!(
-                consumed, 0,
-                "with nothing left to commit, Enter should reach the application as it is"
-            );
-            assert!(take_output(ctx).is_none());
-
-            assert_eq!(
-                count_mae, 11,
-                "before learning: 「Kanji」 (5) + Ctrl-J(1) + .(1) + Ctrl-J(1) + Ctrl-J(1) \
-                 + d(1) + Enter(1) = 11 keystrokes"
-            );
-
-            // --- After learning: another round on the same context (「。」 has been learned) ---
-            let mut count_ato: u32 = 0;
-
-            type_word(ctx, "Kanji", &mut count_ato);
-
-            let consumed = press_trigger_and_count(ctx, &mut count_ato);
-            assert_eq!(consumed, 1, "Ctrl-J should stage 漢字");
-
-            let consumed = press_and_count(ctx, b'.' as u32, 0, &mut count_ato);
-            assert_eq!(
-                consumed, 1,
-                "「.」 should flush the staged 漢字 and land in the buffer"
-            );
-            let word_output = take_output(ctx).expect("漢字 should be flushed");
-            assert_eq!(word_output, "漢字");
-
-            let consumed = press_trigger_and_count(ctx, &mut count_ato);
-            assert_eq!(
-                consumed, 1,
-                "Ctrl-J stages the candidates of 「.」 (learning should have moved 「。」 to the front)"
-            );
-
-            let consumed = press_trigger_and_count(ctx, &mut count_ato);
-            assert_eq!(
-                consumed, 1,
-                "Ctrl-J should enter reselection (begin_reselect)"
-            );
-            assert_eq!(
-                sekka_context_get_candidate_index(ctx),
-                0,
-                "right after reselection starts the learned 「。」 should already be first (index=0) and selected"
-            );
-
-            let mut buf: [*mut c_char; 8] = [ptr::null_mut(); 8];
-            let got = sekka_context_get_candidates(ctx, buf.as_mut_ptr(), 8, 0);
-            assert!(got > 0, "got={}", got);
-            assert_eq!(
-                CStr::from_ptr(buf[0]).to_str().unwrap(),
-                "。",
-                "the learned 「。」 should come first in the candidate list"
-            );
-            sekka_free_candidate_list(buf.as_mut_ptr(), got);
-
-            let consumed = press_and_count(ctx, ENTER, 0, &mut count_ato);
-            assert_eq!(
-                consumed, 1,
-                "Enter should commit 「。」 and forward a newline to the application (M013)"
-            );
-            let dot_output = take_output(ctx).expect("「。」 should be committed");
-            assert_eq!(dot_output, "。");
-            assert_eq!(
-                sekka_context_take_forward_key(ctx),
-                1,
-                "Enter should forward a newline to the application"
-            );
-
-            assert_eq!(
-                count_ato, 10,
-                "after learning: 「Kanji」 (5) + Ctrl-J(1) + .(1) + Ctrl-J(1) + Ctrl-J(1) + Enter(1) \
-                 = 10 keystrokes (「。」 is already first, so no selection key is needed)"
-            );
-
+            for round in 0..2 {
+                let mut count: u32 = 0;
+                type_word(ctx, "Kanji", &mut count);
+                assert_eq!(press_trigger_and_count(ctx, &mut count), 1);
+                assert_eq!(press_and_count(ctx, b'.' as u32, 0, &mut count), 1);
+                assert_eq!(take_output(ctx).as_deref(), Some("漢字"));
+                assert_eq!(press_trigger_and_count(ctx, &mut count), 1);
+                assert_eq!(press_and_count(ctx, ENTER, 0, &mut count), 1);
+                assert_eq!(take_output(ctx).as_deref(), Some("。"), "round {}", round);
+                assert_eq!(sekka_context_take_forward_key(ctx), 1);
+                assert_eq!(count, 9, "Kanji (5) + Ctrl-J + . + Ctrl-J + Enter");
+            }
             sekka_free_dictionary(handles.master_dict);
             sekka_free_dictionary(handles.user_dict);
             sekka_context_free(ctx);
@@ -9065,7 +8871,8 @@ mod tests {
             let sticky = run_with(STICKY, &[Ev::P(SEMI, 0), Ev::P(b'(' as u32, 0)]);
             let plain = run_with(OFF, &[Ev::P(SEMI, 0), Ev::P(b'(' as u32, 0)]);
             assert_eq!(sticky.output, plain.output);
-            assert_eq!(sticky.output, ";(");
+            assert_eq!(sticky.preedit, plain.preedit);
+            assert_eq!(sticky.preedit, ";(");
         }
     }
 
@@ -12616,7 +12423,7 @@ mod tests {
         }
     }
 
-    // --- Symbol rules: the keys they buffer after a lone `z` --------------------
+    // --- Symbol rules and the keys they buffer ---------------------------------
 
     /// Presses each character of `word` and then runs `tail`
     unsafe fn run_word_then(ctx: *mut SekkaContextFfi, word: &str, tail: &[Ev]) -> Outcome {
@@ -12636,12 +12443,12 @@ mod tests {
     }
 
     #[test]
-    fn is_symbol_rule_key_accepts_exactly_the_six_symbols() {
-        for ch in ['(', ')', '{', '}', '*', '/'] {
+    fn is_symbol_rule_key_accepts_exactly_the_five_symbols() {
+        for ch in ['(', ')', '{', '}', '*'] {
             assert!(is_symbol_rule_key(ch as u32), "{:?}", ch);
             assert!(!is_romaji_char(ch as u32), "{:?}", ch);
         }
-        for ch in ['+', '=', '`', '>', ' ', 'a', ';', '<', '.'] {
+        for ch in ['/', '+', '=', '`', '>', ' ', 'a', ';', '<', '.'] {
             assert!(!is_symbol_rule_key(ch as u32), "{:?}", ch);
         }
     }
@@ -12651,10 +12458,15 @@ mod tests {
         unsafe {
             for (word, symbol) in [
                 ("z.", "…"),
-                ("z,", "‥"),
+                ("z,", "・"),
                 ("z-", "〜"),
                 ("zk", "↑"),
-                ("z/", "・"),
+                (".", "。"),
+                (",", "、"),
+                ("...", "…"),
+                ("(", "("),
+                ("*", "*"),
+                ("soudesuz(waraiz)", "そうです（わらい）"),
                 ("z(", "（"),
                 ("z)", "）"),
                 ("z{", "【"),
@@ -12708,36 +12520,32 @@ mod tests {
     }
 
     #[test]
-    fn the_six_symbols_keep_d158_and_d220_anywhere_but_after_a_lone_z() {
+    fn the_five_symbols_are_buffered_and_the_slash_always_separates() {
         unsafe {
-            // Alone: committed at once (D-158), `/` reaches the application.
             for ch in ['(', ')', '{', '}', '*'] {
                 let out = fresh_run("", &[Ev::P(ch as u32, 0)]);
-                assert_eq!(out.consumed, [0], "{:?}: nothing to commit", ch);
-                assert_eq!(out.preedit, "", "{:?}", ch);
+                assert_eq!(out.consumed, [1], "{:?}", ch);
+                assert_eq!(out.preedit, ch.to_string());
             }
+            // Without Ctrl-J the text goes out as typed.
+            let out = fresh_run("foo(bar)", &[Ev::P(0xFF0D, 0)]);
+            assert_eq!(out.output, "foo(bar)");
+
+            // `/` alone reaches the application; after romaji, `z` included, it
+            // commits what is on its left and is held (D-220).
             let out = fresh_run("", &[Ev::P(b'/' as u32, 0)]);
             assert_eq!(out.consumed, [0]);
-
-            // After other romaji: committed with it (D-158) or the separator (D-220).
-            let out = fresh_run("xz(", &[]);
-            assert_eq!(out.output, "xz(");
-            assert_eq!(out.preedit, "");
-            let out = fresh_run("Z(", &[]);
-            assert_eq!(out.output, "Z(", "an uppercase Z is not a rule");
-            let out = fresh_run("ka/", &[]);
-            assert_eq!((out.output.as_str(), out.preedit.as_str()), ("ka", "/"));
-            let out = fresh_run("jazz/", &[]);
-            assert_eq!((out.output.as_str(), out.preedit.as_str()), ("jazz", "/"));
-            let out = fresh_run("Z/", &[]);
-            assert_eq!((out.output.as_str(), out.preedit.as_str()), ("Z", "/"));
+            for left in ["ka", "z", "jonz", "jazz", "Z", "jazz("] {
+                let out = fresh_run(&format!("{}/", left), &[]);
+                assert_eq!((out.output.as_str(), out.preedit.as_str()), (left, "/"));
+            }
         }
     }
 
     #[test]
     fn a_rule_after_the_slash_separator_converts() {
         unsafe {
-            for (word, symbol) in [("ka/z(", "（"), ("ka/z.", "…"), ("ka/z/", "・")] {
+            for (word, symbol) in [("ka/z(", "（"), ("ka/z.", "…"), ("ka/z,", "・")] {
                 let out = fresh_run(word, &[Ev::T]);
                 assert_eq!(
                     out.output, "ka",
@@ -12757,21 +12565,18 @@ mod tests {
     }
 
     #[test]
-    fn a_paren_before_a_word_behaves_as_on_master() {
+    fn a_paren_is_separated_from_a_word_with_a_slash() {
         unsafe {
-            let out = run_with_kanji_dict(OFF, &[Ev::P(b'(' as u32, 0)]);
-            assert_eq!(out.consumed, [0], "`(` alone reaches the application");
-            let mut events = word_events("(Kanji");
+            let mut events = word_events("(/Kanji");
             events.push(Ev::T);
             let out = run_with_kanji_dict(OFF, &events);
-            assert_eq!(out.consumed[0], 0, "`(` reaches the application (D-158)");
-            assert_eq!(out.output, "");
-            assert_eq!(out.preedit, "漢字", "`Kanji` converts on its own");
+            assert_eq!(out.output, "(", "`/` commits the `(` as typed");
+            assert_eq!(out.preedit, "漢字");
         }
     }
 
     #[test]
-    fn a_hint_or_sticky_key_among_the_six_keeps_its_handling() {
+    fn a_hint_or_sticky_key_among_the_five_keeps_its_handling() {
         unsafe {
             // With `(` as the hint key, `z(` is committed as typed (D-158).
             let ctx = sekka_context_new();
