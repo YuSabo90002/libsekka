@@ -5,9 +5,16 @@
 日本語かな漢字変換ライブラリ（Rust）。[Sekka](https://github.com/kiyoka/sekka)（石火、
 Kiyoka Nishiyama 作）の変換モデルを実装し、C ABI を通じて入力メソッドから利用できる。
 
-fcitx5 用のアドオンは [fcitx5-sekka](https://github.com/YuSabo90002/fcitx5-sekka)。
-
 [English version](README.en.md)
+
+## Sekka のリポジトリ
+
+| リポジトリ | 使うところ |
+|---|---|
+| [fcitx5-sekka](https://github.com/YuSabo90002/fcitx5-sekka) | Linux の fcitx5 |
+| [ibus-sekka](https://github.com/YuSabo90002/ibus-sekka) | Linux の IBus（Ubuntu・Fedora の GNOME など） |
+| [windows-sekka](https://github.com/YuSabo90002/windows-sekka) | Windows |
+| [libsekka](https://github.com/YuSabo90002/libsekka) | 上の3つが使う変換ライブラリ |
 
 ## Sekka の変換モデル
 
