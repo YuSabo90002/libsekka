@@ -142,8 +142,13 @@ Symbols can be typed as part of the romaji. The spellings follow SKK (ddskk).
 | `..` | ‥ | | `zh` `zj` `zk` `zl` | ← ↓ ↑ → |
 | `...` `z.` | … | | `z@` | ◎ |
 | `z,` | ・ | | `z:` | ゜ |
-| `z-` | 〜 | | `c1` … `c9` `c0` | ① … ⑨ ⑩ |
-| `zn` | ー | | | |
+| `z-` | 〜 | | `zn` | ー |
+
+For a circled number, type `c` and a digit.
+
+| Keys | `c1` | `c2` | `c3` | `c4` | `c5` | `c6` | `c7` | `c8` | `c9` | `c0` |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Symbol | ① | ② | ③ | ④ | ⑤ | ⑥ | ⑦ | ⑧ | ⑨ | ⑩ |
 
 `(` `)` `{` `}` `*` stay half-width even when converted.
 
