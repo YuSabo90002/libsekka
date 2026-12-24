@@ -61,6 +61,7 @@ How to type with it is described in full in [Using Sekka](docs/usage.en.md).
 - [Building](docs/build.en.md) — building from source and generating a dictionary
 - [C ABI](docs/c-abi.en.md) — the functions input methods call
 - [Upgrading to 0.5.0](docs/upgrade.en.md) — updating from 0.4.0 or earlier
+- [Changes](CHANGELOG.md) — the changes of each version (in Japanese)
 
 ## License
 

@@ -26,6 +26,10 @@ jobs:
             echo "::error::tag $TAG does not match the Cargo.toml version $version (expected v$version)"
             exit 1
           fi
+      - name: Check that CHANGELOG.md describes this version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: sh .github/release-body.sh "$TAG" > /dev/null
 
   packages:
     name: Package (${{ matrix.image }})
@@ -73,13 +77,18 @@ jobs:
         run: |
           sha256sum -- *.deb *.rpm > SHA256SUMS
           cat SHA256SUMS
+      # The changes of this version from CHANGELOG.md, then the fixed release-notes.md.
+      - name: Write the release body
+        env:
+          TAG: ${{ github.ref_name }}
+        run: sh .github/release-body.sh "$TAG" > release-body.md
       # An existing Release of the tag is updated rather than created again, and attachments
       # with the same name are replaced (overwrite_files defaults to true), so a re-run does
       # not duplicate anything.
       - uses: softprops/action-gh-release@v3
         with:
           name: libsekka ${{ github.ref_name }}
-          body_path: .github/release-notes.md
+          body_path: release-body.md
           files: |
             dist/*.deb
             dist/*.rpm

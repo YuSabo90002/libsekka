@@ -53,6 +53,7 @@ fcitx5 用のアドオンは [fcitx5-sekka](https://github.com/YuSabo90002/fcitx
 - [ビルド](docs/build.md) — ソースからのビルドと辞書の生成
 - [C ABI](docs/c-abi.md) — 入力メソッドから呼ぶ関数
 - [更新の注意（0.5.0）](docs/upgrade.md) — 0.4.0 以前からの更新
+- [変更点](CHANGELOG.md) — 版ごとの変更点
 
 ## ライセンス
 
