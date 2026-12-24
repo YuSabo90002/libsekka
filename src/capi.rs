@@ -10265,7 +10265,7 @@ mod tests {
     type KabiEvent = (u32, u32, bool);
 
     /// The dictionary the key tests convert with (headwords of the key table in
-    /// fcitx5-sekka's docs/usage.md)
+    /// libsekka's docs/usage.md)
     fn kabi_dict_entries() -> Vec<(&'static str, Vec<DictEntry>)> {
         let words = |list: &[&str]| list.iter().map(|w| DictEntry::new(*w)).collect();
         vec![
@@ -10417,7 +10417,7 @@ mod tests {
         ]
     }
 
-    /// The key table: every key of the key table in fcitx5-sekka's docs/usage.md and more
+    /// The key table: every key of the key table in libsekka's docs/usage.md and more
     fn kabi_keys() -> Vec<(u32, u32)> {
         let mut keys = Vec::new();
         for c in b'a'..=b'z' {
