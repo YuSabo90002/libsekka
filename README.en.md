@@ -1,12 +1,20 @@
-<p align="center"><img src="docs/sekka.svg" width="128" alt="Sekka"></p>
+<div align="center">
+
+<img src="docs/sekka.svg" width="112" alt="Sekka">
 
 # libsekka
 
-A Japanese kana-kanji conversion library in Rust. It implements the conversion model of
-[Sekka](https://github.com/kiyoka/sekka) by Kiyoka Nishiyama and exposes it to input
-methods through a C ABI.
+### Japanese input without modes.
 
 [日本語版 / Japanese version](README.md)
+
+<img src="docs/demo.svg" width="760" alt="Typing 猫がPCの上で寝てる。 (the cat is sleeping on the PC) as Neko, ga, PC/no, Ue, de and neTeru., each converted with Ctrl-J">
+
+</div>
+
+A Rust library that gives input methods the conversion of [Sekka](https://github.com/kiyoka/sekka) by
+Kiyoka Nishiyama, through a C ABI. To type Japanese with it, pick the repository for your
+environment from the table below.
 
 ## Sekka repositories
 
@@ -17,10 +25,31 @@ methods through a C ABI.
 | [windows-sekka](https://github.com/YuSabo90002/windows-sekka) | Windows |
 | [libsekka](https://github.com/YuSabo90002/libsekka) | the conversion library the three above use |
 
+## How to type
+
+Type Japanese and English without switching anything, and press Ctrl-J where you want Japanese.
+
+- **No modes.** You never have to check whether Japanese input is on. English such as `PC` goes in as
+  you type it.
+- **Uppercase makes kanji.** Start a word with an uppercase letter to get kanji. For a word with
+  okurigana, make the letter where the okurigana starts uppercase.
+
+  | Keystrokes | Result |
+  |---|---|
+  | `kanji` Ctrl-J | かんじ |
+  | `Kanji` Ctrl-J | 漢字 |
+  | `kanJi` Ctrl-J | 感じ |
+
+- **You decide where words end.** Each word is converted on its own, so there are no clause boundaries
+  to fix after converting.
+- **Typos still find the word.** Typing `Nihogno` gives 日本語.
+
+There is more in [Using Sekka](docs/usage.en.md).
+
 ## The Sekka conversion model
 
 The **position of the uppercase letters** in the romaji input decides what kind of
-conversion happens, so there is no mode-switching key.
+conversion happens.
 
 | Input | Conversion | Result |
 |---|---|---|
@@ -46,8 +75,6 @@ reach the intended word.
 Prefixes and suffixes are looked up under readings marked with `>`, as in SKK dictionaries (`chou>` →
 超, `>teki` → 的). Readings containing `>` are looked up without fuzzy search, and an ordinary conversion
 without `>` never offers words that exist only under prefix or suffix readings.
-
-How to type with it is described in full in [Using Sekka](docs/usage.en.md).
 
 ## Structure
 
