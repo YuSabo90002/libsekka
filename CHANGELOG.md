@@ -2,6 +2,12 @@
 
 版ごとの変更点を新しい順に書きます。各版の節は、[リリースのページ](https://github.com/YuSabo90002/libsekka/releases)にもそのまま載ります。
 
+## v0.21.0
+
+- C ABI に `sekka_context_get_live_guide_text`・`sekka_context_get_settled_guide_text` を足しました。「いま Ctrl-J を押すと出る語」を、角括弧を付けずに返します。これまでの `sekka_context_get_live_guide`・`sekka_context_get_settled_guide` は、角括弧を付けたまま返します。
+
+変換の動きは変わりません。
+
 ## v0.20.0
 
 **打ち方が変わったところ**
