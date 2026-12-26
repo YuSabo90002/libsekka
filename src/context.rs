@@ -4770,6 +4770,29 @@ mod tests {
         );
     }
 
+    /// As in SKK, the capital decides where a sokuon belongs: on the second of the
+    /// doubled letters it is the end of the stem (`ねっs`), on the first the start of
+    /// the okurigana (`ねs`).
+    #[test]
+    fn the_capital_decides_whether_a_sokuon_belongs_to_the_stem_or_the_okurigana() {
+        let mut dict = MockDictionary::new();
+        dict.add_entry("ねっs", "熱");
+        dict.add_entry("ねs", "寝");
+        dict.add_entry("かt", "買");
+        let dict = Arc::new(dict);
+        for (input, expected) in [
+            ("NesSuru", "熱する"),
+            ("nesSuru", "熱する"),
+            ("NesSita", "熱した"),
+            ("NeSsuru", "寝っする"),
+            ("KaTta", "買った"),
+        ] {
+            let mut ctx = SekkaContext::new();
+            ctx.add_dictionary(dict.clone());
+            assert_eq!(commit_then_reselect(&mut ctx, input), expected, "{input}");
+        }
+    }
+
     #[test]
     fn okuri_ari_conversion_does_not_mix_in_candidates_of_the_okuri_nashi_reading_key() {
         let mut ctx = SekkaContext::new();
@@ -7720,6 +7743,8 @@ mod tests {
             ("kanJi", "かん*じ"),
             ("ShiraBeru", "しら*べる"),
             ("KaTta", "か*った"),
+            ("NesSuru", "ねっ*する"),
+            ("NeSsuru", "ね*っする"),
         ] {
             let mut ctx = SekkaContext::new();
             for ch in input.chars() {

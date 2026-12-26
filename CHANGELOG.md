@@ -2,6 +2,12 @@
 
 版ごとの変更点を新しい順に書きます。各版の節は、[リリースのページ](https://github.com/YuSabo90002/libsekka/releases)にもそのまま載ります。
 
+## 未公開
+
+**直したところ**
+
+- 「熱する」「達する」「発する」のように、漢字の読みが「っ」で終わる語を `NesSuru` と打って変換できるようになりました。これまでは「ねsする」になっていました。2つ続く文字の2つ目を大文字にすると「っ」は漢字の読みに、1つ目を大文字にすると送り仮名に入ります（`KaTta` → 買った）。SKK と同じ決まりです。
+
 ## v0.21.0
 
 - C ABI に `sekka_context_get_live_guide_text`・`sekka_context_get_settled_guide_text` を足しました。「いま Ctrl-J を押すと出る語」を、角括弧を付けずに返します。これまでの `sekka_context_get_live_guide`・`sekka_context_get_settled_guide` は、角括弧を付けたまま返します。

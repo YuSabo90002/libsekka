@@ -298,6 +298,9 @@ Look here when something behaves differently from what you expected.
   lowercase. `KAnji` and `SHIneru`, where Shift was held too long, are the same as `Kanji` and
   `Shineru`. A lone `n` counts the same way (`NAka` is `Naka`).
 - If there is a kana before it, it starts the okurigana (`AU` → 合う).
+- In a word with a small っ, which of the two same letters is uppercase decides the side the っ goes to.
+  The first one puts it in the okurigana (`KaTta` → 買**った**). The second one puts it in the reading of
+  the kanji (`NesSuru` → ねっ + する → 熱**する**).
 - `kAnji`, which starts in lowercase, is not treated this way.
 - The letters you typed do not change. Turning `KAnji` into letters with Ctrl-L gives `KAnji`.
 - Type ゐ with `yi` or `wyi` and ゑ with `wye`. `wi` and `we` are うぃ and うぇ.

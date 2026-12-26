@@ -331,16 +331,33 @@ pub fn romaji_to_kana(romaji: &str) -> String {
 ///
 /// Like [`romaji_to_kana`] on each part, but the symbol rules apply only when the
 /// whole input converts: the `.` of `.NET` stays as typed.
+///
+/// A consonant doubled across the split is a sokuon that belongs to the stem, as
+/// in SKK: `NesSuru` is ねっ + する (熱する, `ねっs` in SKK-JISYO.L), while
+/// `NeSsuru` is ね + っする.
 pub fn stem_and_okuri_to_kana(romaji: &str, at: usize) -> (String, String) {
     let (stem, okuri) = romaji.split_at(at);
-    if is_strictly_convertible(romaji) {
+    let (stem, sokuon) = match stem.chars().last() {
+        Some(last) if is_doubled_consonant(last, okuri) => (&stem[..stem.len() - 1], "っ"),
+        _ => (stem, ""),
+    };
+    let (stem_kana, okuri_kana) = if is_strictly_convertible(romaji) {
         (romaji_to_kana(stem), romaji_to_kana(okuri))
     } else {
         (
             convert_pieces(vec![Piece::Romaji(stem)]),
             convert_pieces(vec![Piece::Romaji(okuri)]),
         )
-    }
+    };
+    (stem_kana + sokuon, okuri_kana)
+}
+
+/// Whether `last` and the first letter of `next` are the same consonant, which
+/// the converter reads as a sokuon (`nn` is ん, not a sokuon)
+fn is_doubled_consonant(last: char, next: &str) -> bool {
+    last.is_ascii_alphabetic()
+        && !matches!(last.to_ascii_lowercase(), 'a' | 'i' | 'u' | 'e' | 'o' | 'n')
+        && next.starts_with(|c: char| c.eq_ignore_ascii_case(&last))
 }
 
 /// Converts the pieces in order, each romaji part on its own
@@ -949,6 +966,31 @@ mod tests {
     // must also be in LEGACY_RULES. D-206: wi and we move from the old wyi/wye
     // kana to the usual u + small i/e; the old kana are typed with yi, wyi and wye.
     const CHANGED_RULES: [(&str, &str); 2] = [("wi", "うぃ"), ("we", "うぇ")];
+
+    #[test]
+    fn a_consonant_doubled_across_the_okurigana_boundary_is_a_sokuon_of_the_stem() {
+        for (input, at, stem, okuri) in [
+            ("NesSuru", 3, "ねっ", "する"),
+            ("NesSita", 3, "ねっ", "した"),
+            ("NekKo", 3, "ねっ", "こ"),
+            ("MotTe", 3, "もっ", "て"),
+            // The capital on the first letter keeps the sokuon in the okurigana.
+            ("NeSsuru", 2, "ね", "っする"),
+            ("KaTta", 2, "か", "った"),
+            // `nn` is ん, and different letters or vowels are no sokuon.
+            ("KanNa", 3, "かん", "な"),
+            ("kanJi", 3, "かん", "じ"),
+            ("KaAi", 2, "か", "あい"),
+            // A symbol rule after the okurigana still applies.
+            ("NesSuru.", 3, "ねっ", "する。"),
+        ] {
+            assert_eq!(
+                stem_and_okuri_to_kana(input, at),
+                (stem.to_string(), okuri.to_string()),
+                "input={input:?}"
+            );
+        }
+    }
 
     #[test]
     fn is_strictly_convertible_boundary_cases() {
