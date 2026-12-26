@@ -1752,9 +1752,10 @@ impl SekkaContext {
         (!typed.is_empty()).then_some(typed)
     }
 
-    /// The guide for `typed`: the first candidate Ctrl-J would stage, wrapped in
-    /// `[` `]`, or `None` when there is none or when it is only the typed letters
-    /// in another width (Ctrl-J would change nothing worth seeing)
+    /// The guide for `typed`: the first candidate Ctrl-J would stage, as it is
+    /// (without the `[` `]` of [`live_guide_at`](Self::live_guide_at)), or `None`
+    /// when there is none or when it is only the typed letters in another width
+    /// (Ctrl-J would change nothing worth seeing)
     fn guide_for(&self, typed: &str) -> Option<String> {
         if typed.is_empty() {
             return None;
@@ -1767,7 +1768,7 @@ impl SekkaContext {
         ) {
             return None;
         }
-        Some(format!("[{}]", first.display))
+        Some(first.display.clone())
     }
 
     /// Whether the typing has stopped long enough at `now` for a waiting
@@ -1792,6 +1793,12 @@ impl SekkaContext {
     /// shown. Takes `&self` and records no learning, so computing it changes
     /// nothing.
     pub fn live_guide_at(&self, now: Instant) -> Option<String> {
+        self.live_guide_text_at(now).map(|text| format!("[{text}]"))
+    }
+
+    /// The always-on guide at `now` without the `[` `]` around it: the same as
+    /// [`live_guide_at`](Self::live_guide_at) otherwise
+    pub fn live_guide_text_at(&self, now: Instant) -> Option<String> {
         let typed = self.guide_input()?;
         match crate::romaji::complete_prefix(typed) {
             Some(held) if !self.guide_settled_at(now) => self.guide_for(held),
@@ -1803,6 +1810,12 @@ impl SekkaContext {
     /// stage for the input as it is (the same rules as
     /// [`live_guide_at`](Self::live_guide_at))
     pub fn settled_guide(&self) -> Option<String> {
+        self.settled_guide_text().map(|text| format!("[{text}]"))
+    }
+
+    /// What the always-on guide shows once the typing stops, without the `[` `]`
+    /// around it: the same as [`settled_guide`](Self::settled_guide) otherwise
+    pub fn settled_guide_text(&self) -> Option<String> {
         self.guide_for(self.guide_input()?)
     }
 

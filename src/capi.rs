@@ -2319,6 +2319,39 @@ pub unsafe extern "C" fn sekka_context_get_live_guide(ctx: *mut SekkaContextFfi)
     .unwrap_or(ptr::null_mut())
 }
 
+/// Returns the always-on real-time guide without the `[` `]` around it
+///
+/// The same as `sekka_context_get_live_guide` otherwise, for a frontend that
+/// shows the guide apart from the text being typed (a popup), where nothing has
+/// to mark it off. An empty string when there is no guide. The caller must
+/// release the returned string with `sekka_free_string`. Returns NULL for a NULL
+/// pointer or on panic.
+///
+/// # Safety
+/// `ctx` must be NULL or an unfreed pointer returned by `sekka_context_new`.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_context_get_live_guide_text(
+    ctx: *mut SekkaContextFfi,
+) -> *mut c_char {
+    if ctx.is_null() {
+        return ptr::null_mut();
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `ctx` is not NULL (checked above) and the caller guarantees that
+        // it is an unfreed pointer returned by `sekka_context_new`.
+        let ctx = unsafe { &*ctx };
+        let guide = ctx
+            .ctx
+            .live_guide_text_at(Instant::now())
+            .unwrap_or_default();
+        match CString::new(guide) {
+            Ok(cstr) => cstr.into_raw(),
+            Err(_) => ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
 /// Returns what the always-on guide shows once the typing stops
 ///
 /// The same as `sekka_context_get_live_guide` after
@@ -2337,6 +2370,36 @@ pub unsafe extern "C" fn sekka_context_get_settled_guide(ctx: *mut SekkaContextF
     catch_unwind(std::panic::AssertUnwindSafe(|| {
         let ctx = unsafe { &*ctx };
         let guide = ctx.ctx.settled_guide().unwrap_or_default();
+        match CString::new(guide) {
+            Ok(cstr) => cstr.into_raw(),
+            Err(_) => ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Returns what the always-on guide shows once the typing stops, without the
+/// `[` `]` around it
+///
+/// The same as `sekka_context_get_settled_guide` otherwise; it goes with
+/// `sekka_context_get_live_guide_text`. An empty string when nothing is shown
+/// then. The caller must release the returned string with `sekka_free_string`.
+/// Returns NULL for a NULL pointer or on panic.
+///
+/// # Safety
+/// `ctx` must be NULL or an unfreed pointer returned by `sekka_context_new`.
+#[no_mangle]
+pub unsafe extern "C" fn sekka_context_get_settled_guide_text(
+    ctx: *mut SekkaContextFfi,
+) -> *mut c_char {
+    if ctx.is_null() {
+        return ptr::null_mut();
+    }
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `ctx` is not NULL (checked above) and the caller guarantees that
+        // it is an unfreed pointer returned by `sekka_context_new`.
+        let ctx = unsafe { &*ctx };
+        let guide = ctx.ctx.settled_guide_text().unwrap_or_default();
         match CString::new(guide) {
             Ok(cstr) => cstr.into_raw(),
             Err(_) => ptr::null_mut(),
@@ -9319,10 +9382,48 @@ mod tests {
     }
 
     #[test]
+    fn the_guide_text_functions_leave_out_only_the_brackets() {
+        unsafe {
+            let ctx = sekka_context_new();
+            let all = |ctx| {
+                [
+                    sekka_context_get_live_guide(ctx),
+                    sekka_context_get_live_guide_text(ctx),
+                    sekka_context_get_settled_guide(ctx),
+                    sekka_context_get_settled_guide_text(ctx),
+                ]
+                .map(|raw| {
+                    let text = CStr::from_ptr(raw).to_str().unwrap().to_string();
+                    sekka_free_string(raw);
+                    text
+                })
+            };
+            // Nothing typed: every one is empty, not "[]".
+            assert_eq!(all(ctx), ["", "", "", ""]);
+            for ch in "nihongo".chars() {
+                sekka_context_process_key_event(ctx, ch as u32, 0, 0);
+            }
+            assert_eq!(
+                all(ctx),
+                ["[にほんご]", "にほんご", "[にほんご]", "にほんご"]
+            );
+            sekka_context_free(ctx);
+
+            // Brackets of the word itself stay.
+            let ctx = sekka_context_new();
+            sekka_context_process_key_event(ctx, '[' as u32, 0, 0);
+            assert_eq!(all(ctx), ["[「]", "「", "[「]", "「"]);
+            sekka_context_free(ctx);
+        }
+    }
+
+    #[test]
     fn the_live_guide_functions_accept_null() {
         unsafe {
             assert!(sekka_context_get_live_guide(ptr::null_mut()).is_null());
             assert!(sekka_context_get_settled_guide(ptr::null_mut()).is_null());
+            assert!(sekka_context_get_live_guide_text(ptr::null_mut()).is_null());
+            assert!(sekka_context_get_settled_guide_text(ptr::null_mut()).is_null());
             assert_eq!(sekka_context_live_guide_change_ms(ptr::null_mut()), 0);
         }
     }

@@ -70,7 +70,7 @@ reading.
 ### Seeing the result before you press
 
 While you type romaji, the word that Ctrl-J would give right now is shown in small text, like
-`[日本語]`. Use it to judge whether to press.
+`日本語`. Use it to judge whether to press.
 
 ## 3. Choosing another candidate
 
